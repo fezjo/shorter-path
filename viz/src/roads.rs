@@ -60,10 +60,10 @@ struct Run {
     final_us: u64,
 }
 
-struct Job<T> {
-    handle: std::thread::JoinHandle<T>,
-    progress: Arc<AtomicUsize>,
-    total: usize,
+pub(crate) struct Job<T> {
+    pub(crate) handle: std::thread::JoinHandle<T>,
+    pub(crate) progress: Arc<AtomicUsize>,
+    pub(crate) total: usize,
 }
 
 struct Pre<T> {
@@ -94,6 +94,8 @@ struct Iso {
     dijkstra_us: u64,
     reached: usize,
     agree: bool,
+    /// width of one colour band in tenths of a second (rescaled to the farthest reached vertex)
+    band: Cost,
 }
 
 struct TableResult {
@@ -165,12 +167,12 @@ pub struct RoadView {
     pending_table: bool,
 }
 
-fn fmt_time(tenths: Cost) -> String {
+pub(crate) fn fmt_time(tenths: Cost) -> String {
     let s = tenths / 10;
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn fmt_us(us: u64) -> String {
+pub(crate) fn fmt_us(us: u64) -> String {
     if us >= 10_000 {
         format!("{:.1} ms", us as f64 / 1000.0)
     } else {
@@ -636,7 +638,13 @@ impl RoadView {
         let dijkstra_us = t.elapsed().as_micros() as u64;
         let (d, st) = ph.data.one_to_all(&ch.data, v);
         let reached = d.iter().filter(|&&x| x < INF).count();
-        self.iso = Some(Iso { source: v, agree: d == truth, d, st, dijkstra_us, reached });
+        // about 12 bands over the reached range, in a round number of minutes
+        let max = d.iter().copied().filter(|&x| x < INF).max().unwrap_or(0);
+        let want_min = (max as f64 / 600.0 / 12.0).max(0.5);
+        let steps = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0];
+        let step = steps.iter().copied().find(|&x| x >= want_min).unwrap_or(120.0);
+        let band = (step * 600.0) as Cost;
+        self.iso = Some(Iso { source: v, agree: d == truth, d, st, dijkstra_us, reached, band });
         self.iso_dirty = true;
     }
 
@@ -723,7 +731,7 @@ impl RoadView {
             if outside(a.0, a.1) && outside(b.0, b.1) && pts.iter().all(|p| outside(p.0 as f64, p.1 as f64)) {
                 continue;
             }
-            let col = iso_color((d / 9000) as usize);
+            let col = iso_color((d / iso.band) as usize);
             let width = match rg.edge_class[e] {
                 0..=2 => 3,
                 3 | 4 => 2,
@@ -1035,12 +1043,15 @@ impl RoadView {
             ui.label(format!("source vertex {}", iso.source));
         }
         ui.separator();
-        ui.label("Colour bands (15 minutes each):");
-        ui.horizontal_wrapped(|ui| {
-            for b in 0..12 {
-                ui.colored_label(iso_color(b), format!("\u{25a0} {}-{}", b * 15, (b + 1) * 15));
-            }
-        });
+        if let Some(iso) = &self.iso {
+            let step = iso.band as f64 / 600.0;
+            ui.label(format!("Colour bands ({step} minutes each, rescaled to the farthest reachable vertex):"));
+            ui.horizontal_wrapped(|ui| {
+                for b in 0..12 {
+                    ui.colored_label(iso_color(b), format!("\u{25a0} {}-{}", b as f64 * step, (b + 1) as f64 * step));
+                }
+            });
+        }
     }
 
     fn side_table(&mut self, ui: &mut egui::Ui) {
@@ -1271,7 +1282,7 @@ impl RoadView {
     }
 }
 
-/// Isochrone colour of a 15-minute band: green -> yellow -> red -> purple -> blue.
+/// Isochrone colour of a band: green -> yellow -> red -> purple -> blue.
 fn iso_color(band: usize) -> Color32 {
     const P: [[u8; 3]; 12] = [
         [30, 200, 80],
@@ -1292,7 +1303,7 @@ fn iso_color(band: usize) -> Color32 {
 }
 
 /// Clip the segment to `[0,w] x [0,h]` (Liang-Barsky), then Bresenham with a square brush.
-fn draw_line(img: &mut [Color32], w: usize, h: usize, a: Pos2, b: Pos2, col: Color32, width: i32) {
+pub(crate) fn draw_line(img: &mut [Color32], w: usize, h: usize, a: Pos2, b: Pos2, col: Color32, width: i32) {
     let (x0, y0, x1, y1) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
     let (dx, dy) = (x1 - x0, y1 - y0);
     let (mut t0, mut t1) = (0.0f64, 1.0f64);

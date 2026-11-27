@@ -1,4 +1,4 @@
-# Shortest-path visualizer
+# Shorter paths
 
 A desktop visualizer (Rust, egui) for a lecture on shortest paths beyond Dijkstra and A*, on a terrain
 grid with a visible counter of work done. The algorithms live in `core` (no GUI dependencies, fully
@@ -29,10 +29,10 @@ side cells passable unless "allow corner cutting" is on. Palette and costs are i
 | D* Lite | the optimized Figure 4 version, in scenario mode (robot + live edits + A* rerun comparison) |
 | Contraction Hierarchies | built on a background thread; stall-on-demand; rank heat map; shortcuts; stale badge |
 | PHAST, RPHAST, CH buckets | road-network mode only (isochrones, distance tables) |
+| Customizable CH, Ramalingam-Reps | city-traffic mode only (`core/src/cch.rs`, `rr.rs`) |
 
-Not implemented: LPA*, Tier B (ARA*, Adaptive A*, PHAST/RPHAST, hub labels, customizable CH, Ramalingam-Reps,
-HPA*), Tier C, fog of war, and the traffic demo plus PHAST isochrones, distance tables and the cross-city scaling view
-of the road-network demos (see "Road networks" below for what exists).
+Not implemented: LPA*, Tier B (ARA*, Adaptive A*, hub labels, HPA*), Tier C, fog of war, hub labels and the
+cross-city scaling view of the road-network demos (see "Road networks" and "City traffic" below for what exists).
 See `NOTES.md` for status, decisions and deviations.
 
 ## Using the GUI
@@ -100,7 +100,7 @@ repeats N random queries in the background.
 | CH (3.2 s, 10 MB) | 118 | 89 us |
 
 Tabs in Roads mode: **Routes** (Run animates the search spaces growing, with Pause/Step/Finish), **Isochrones (PHAST)**
-(click a source: 15-minute bands, PHAST vs Dijkstra timing) and **Distance tables** (k x k travel times by four methods,
+(click a source: colour bands rescaled to the farthest reachable vertex, PHAST vs Dijkstra timing) and **Distance tables** (k x k travel times by four methods,
 timed and cross-checked: Dijkstra from each source, CH point-to-point, CH buckets, RPHAST).
 
 | Slovakia | Dijkstra | PHAST / RPHAST / buckets |
@@ -109,6 +109,30 @@ timed and cross-checked: Dijkstra from each source, CH point-to-point, CH bucket
 | 50 x 50 table | 1.9 s | RPHAST 3.3 ms, CH buckets 5.6 ms (2500 CH queries: 226 ms) |
 
 Map data © OpenStreetMap contributors (ODbL).
+
+## City traffic (third mode switch; demo 3)
+
+A city with **simulated** traffic (labelled as such in the UI; no real data). Needs an imported city, as above.
+
+```bash
+cargo run --release --bin bench_traffic Bratislava 100 0.8   # the same table without the GUI
+```
+
+Demo script: pick a city, press "Random far-apart pair". The table shows Dijkstra, A*, ALT, CH and Customizable CH on
+the same query.
+1. Drag the **congestion** slider (or run the rush hour): ALT stays exact, only slower; CH turns red "STALE" and its route
+   is marked "differs!" because it answers for the old weights.
+2. **Rebuild** CH (seconds on a country) against CCH **Customize** (tens of ms): same answers, about 30x less update time.
+   Press Recompute on ALT to see the landmark cost and the expansions drop.
+3. **Random incidents** / **Close a road on the route** / click-to-close: roads turn magenta (closed) or violet (x5).
+   Bring congestion back to 0 after building ALT in heavy traffic to see "STALE: a cost dropped" on ALT.
+4. **Driver**: Start driver, Drive, then close roads ahead. The table lists D* Lite expansions per edit against A* rerun
+   from the vehicle (teal and orange overlays), cumulative bars, and Ramalingam-Reps repairs for all targets. A closure that
+   forces a big detour can make D* Lite no better than A*; local ones are far cheaper. Tick "ALT heuristic" for the
+   ALT-based variant.
+
+Measured (release, congestion 0.8, 100 queries), see `NOTES.md` for the full table: Slovakia CH rebuild 3.5 s vs CCH
+customization 119 ms; expanded per query Dijkstra 72,841, ALT old landmarks 31,952, ALT recomputed 4,717, CH 115, CCH 475.
 
 ## Map file format
 
@@ -128,6 +152,7 @@ palette =:50 .:100 f:200 ~:400 #:wall
 
 * `core/src/graph.rs` graph abstraction (directed, in/out edges, CSR with base/current costs), `grid.rs` the grid,
   `astar.rs`, `bidir.rs`, `alt.rs`, `dstar.rs`, `ch.rs`, `gen.rs`, `mapfile.rs`, `road.rs` (synthetic directed road graph).
+* `core/src/traffic.rs` traffic model, `cch.rs` Customizable CH, `rr.rs` Ramalingam-Reps, `viz/src/traffic.rs` the city-traffic mode.
 * `core/src/roadnet.rs` road graph + binary format, `osm-import/` the importer, `cities.toml` the city list.
 * `viz/src/main.rs` the application, `viz/src/scenario.rs` the D* Lite scenario, `viz/src/roads.rs` the road-network mode.
 * Playback extras (grid mode): "Clean reset" forgets ALT/CH data so the next run includes preprocessing; "Precompute" builds it first.

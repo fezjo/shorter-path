@@ -1,6 +1,7 @@
-//! Shortest-path visualizer: terrain painting with undo, start/goal placement, animated
+//! Shorter-paths visualizer: terrain painting with undo, start/goal placement, animated
 //! Dijkstra / A* / bidirectional Dijkstra / ALT, one or two panes (compare mode).
 mod roads;
+mod traffic;
 mod scenario;
 use scenario::Scenario;
 
@@ -260,6 +261,7 @@ enum Edit {
 enum Mode {
     Grid,
     Roads,
+    Traffic,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,6 +297,7 @@ struct App {
     tool: Tool,
     mode: Mode,
     roads: Option<roads::RoadView>,
+    traffic: Option<traffic::TrafficView>,
     /// debugging aid: VIZ_MODE / VIZ_DEMO / VIZ_SCREENSHOT environment variables
     dbg: DebugHook,
     tab: Tab,
@@ -342,6 +345,7 @@ impl App {
             panes: vec![Pane::new(default_algo(0), 0)],
             mode: Mode::Grid,
             roads: None,
+            traffic: None,
             dbg: DebugHook::from_env(),
             tab: Tab::Algo,
             overlaid: false,
@@ -731,11 +735,17 @@ impl App {
     // ---- UI ----
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Shortest paths");
+            ui.heading("Shorter paths");
             ui.selectable_value(&mut self.mode, Mode::Grid, "Terrain grid");
             ui.selectable_value(&mut self.mode, Mode::Roads, "Road networks");
+            ui.selectable_value(&mut self.mode, Mode::Traffic, "City traffic");
         });
         ui.separator();
+        if self.mode == Mode::Traffic {
+            let r = self.traffic.get_or_insert_with(traffic::TrafficView::new);
+            r.side(ui);
+            return;
+        }
         if self.mode == Mode::Roads {
             let r = self.roads.get_or_insert_with(roads::RoadView::new);
             r.side(ui);
@@ -1392,6 +1402,7 @@ struct DebugHook {
     after: f64,
     demo: Option<String>,
     mode_roads: bool,
+    mode_traffic: bool,
     started: std::time::Instant,
     demo_done: bool,
     requested: bool,
@@ -1404,6 +1415,7 @@ impl DebugHook {
             after: std::env::var("VIZ_SHOT_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0),
             demo: std::env::var("VIZ_DEMO").ok(),
             mode_roads: std::env::var("VIZ_MODE").is_ok_and(|m| m == "roads"),
+            mode_traffic: std::env::var("VIZ_MODE").is_ok_and(|m| m == "traffic"),
             started: std::time::Instant::now(),
             demo_done: false,
             requested: false,
@@ -1416,9 +1428,16 @@ impl App {
         if self.dbg.mode_roads && self.mode != Mode::Roads {
             self.mode = Mode::Roads;
         }
+        if self.dbg.mode_traffic && self.mode != Mode::Traffic {
+            self.mode = Mode::Traffic;
+        }
         if self.dbg.demo.is_some() && !self.dbg.demo_done && self.dbg.started.elapsed().as_secs_f64() > 1.0 {
             self.dbg.demo_done = true;
-            if self.mode == Mode::Roads {
+            if self.mode == Mode::Traffic {
+                if let Some(r) = &mut self.traffic {
+                    r.demo(self.dbg.demo.as_deref().unwrap_or("table"));
+                }
+            } else if self.mode == Mode::Roads {
                 if let Some(r) = &mut self.roads {
                     r.demo(self.dbg.demo.as_deref().unwrap_or("routes"));
                 }
@@ -1495,6 +1514,18 @@ impl eframe::App for App {
             self.advance(10f32.powf(self.speed) as usize);
             ctx.request_repaint();
         }
+        if self.mode == Mode::Traffic {
+            self.traffic.get_or_insert_with(traffic::TrafficView::new).tick(ctx);
+            egui::SidePanel::left("side").default_width(440.0).width_range(380.0..=560.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+            });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                if let Some(r) = &mut self.traffic {
+                    r.canvas(ui);
+                }
+            });
+            return;
+        }
         if self.mode == Mode::Roads {
             if let Some(r) = &mut self.roads {
                 r.tick(ctx);
@@ -1556,8 +1587,8 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]).with_title("Shortest paths"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]).with_title("Shorter paths"),
         ..Default::default()
     };
-    eframe::run_native("Shortest paths", opts, Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native("Shorter paths", opts, Box::new(|_| Ok(Box::new(App::new()))))
 }

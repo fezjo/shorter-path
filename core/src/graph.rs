@@ -179,9 +179,7 @@ impl CsrGraph {
     pub fn tails(&self) -> Vec<u32> {
         let mut t = vec![0u32; self.out_to.len()];
         for u in 0..self.n {
-            for e in self.out_first[u] as usize..self.out_first[u + 1] as usize {
-                t[e] = u as u32;
-            }
+            t[self.out_first[u] as usize..self.out_first[u + 1] as usize].fill(u as u32);
         }
         t
     }

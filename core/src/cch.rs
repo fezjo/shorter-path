@@ -50,8 +50,8 @@ pub struct Cch {
     bwd: Vec<Cost>,
     fwd_mid: Vec<u32>,
     bwd_mid: Vec<u32>,
-    /// `[slot(z,x), slot(z,y), slot(x,y)]` with `z < x < y` in rank; ordered by `z`
-    tri: Option<Vec<[u32; 3]>>,
+    /// `[slot(z,x), slot(z,y), slot(x,y), z]` with `z < x < y` in rank; ordered by `z`
+    tri: Option<Vec<[u32; 4]>>,
     pub stats: CchStats,
 }
 
@@ -141,6 +141,13 @@ fn nested_dissection(adj: &[Vec<u32>], coords: &[(f64, f64)]) -> Vec<u32> {
     order
 }
 
+fn slot_in(up_first: &[u32], up_to: &[u32], rank: &[u32], a: u32, b: u32) -> Option<usize> {
+    let (lo, hi) = if rank[a as usize] < rank[b as usize] { (a, b) } else { (b, a) };
+    let (s, e) = (up_first[lo as usize] as usize, up_first[lo as usize + 1] as usize);
+    let target = rank[hi as usize];
+    up_to[s..e].binary_search_by_key(&target, |&w| rank[w as usize]).ok().map(|i| s + i)
+}
+
 impl Cch {
     /// Phases 1 and 2. Needs vertex coordinates. Call `customize` afterwards.
     pub fn build_structure<G: Graph>(graph: &G) -> Cch {
@@ -214,8 +221,8 @@ impl Cch {
                 let (a, b) = (cch.up_first[z as usize] as usize, cch.up_first[z as usize + 1] as usize);
                 for i in a..b {
                     for j in i + 1..b {
-                        let e = cch.slot(cch.up_to[i], cch.up_to[j]).expect("chordal: edge between upper neighbours");
-                        tri.push([i as u32, j as u32, e as u32]);
+                        let e = slot_in(&cch.up_first, &cch.up_to, &cch.rank, cch.up_to[i], cch.up_to[j]).expect("chordal: edge between upper neighbours");
+                        tri.push([i as u32, j as u32, e as u32, z]);
                     }
                 }
             }
@@ -241,11 +248,7 @@ impl Cch {
 
     /// Slot of the undirected edge `{a,b}`, stored at the lower-ranked endpoint.
     fn slot(&self, a: u32, b: u32) -> Option<usize> {
-        let (lo, hi) = if self.rank[a as usize] < self.rank[b as usize] { (a, b) } else { (b, a) };
-        let (s, e) = (self.up_first[lo as usize] as usize, self.up_first[lo as usize + 1] as usize);
-        let list = &self.up_to[s..e];
-        let target = self.rank[hi as usize];
-        list.binary_search_by_key(&target, |&w| self.rank[w as usize]).ok().map(|i| s + i)
+        slot_in(&self.up_first, &self.up_to, &self.rank, a, b)
     }
 
     /// Phase 3: load the current costs of `graph` and run the lower-triangle pass.
@@ -271,7 +274,7 @@ impl Cch {
             }
         }
         // z below x below y: x->y via z is bwd(z,x) + fwd(z,y); y->x via z is bwd(z,y) + fwd(z,x)
-        let mut relax = |zx: usize, zy: usize, xy: usize, z: u32, fwd: &mut [Cost], bwd: &mut [Cost], fm: &mut [u32], bm: &mut [u32]| {
+        let relax = |zx: usize, zy: usize, xy: usize, z: u32, fwd: &mut [Cost], bwd: &mut [Cost], fm: &mut [u32], bm: &mut [u32]| {
             let c = bwd[zx] + fwd[zy];
             if c < fwd[xy] {
                 fwd[xy] = c;
@@ -285,33 +288,16 @@ impl Cch {
         };
         let (fwd, bwd, fm, bm) = (&mut self.fwd, &mut self.bwd, &mut self.fwd_mid, &mut self.bwd_mid);
         if let Some(tri) = &self.tri {
-            // triangles are ordered by z, so (z,x) and (z,y) are final when they are used
-            let mut z_of = 0usize;
-            let mut z = self.order[0];
-            let mut zend = self.up_first[z as usize + 1] as usize;
-            let _ = (&mut z_of, &mut zend);
-            // the owner of slot i is found by walking the order in step with the list
-            let mut owner = vec![0u32; 0];
-            owner.reserve(0);
+            // ordered by z, so slots (z,x) and (z,y) are final when they are used
             for t in tri {
-                let zi = t[0] as usize;
-                while zi >= zend {
-                    z_of += 1;
-                    z = self.order[z_of];
-                    zend = self.up_first[z as usize + 1] as usize;
-                }
-                relax(t[0] as usize, t[1] as usize, t[2] as usize, z, fwd, bwd, fm, bm);
+                relax(t[0] as usize, t[1] as usize, t[2] as usize, t[3], fwd, bwd, fm, bm);
             }
         } else {
             for &z in &self.order {
                 let (a, b) = (self.up_first[z as usize] as usize, self.up_first[z as usize + 1] as usize);
                 for i in a..b {
                     for j in i + 1..b {
-                        let (x, y) = (self.up_to[i], self.up_to[j]);
-                        let (lo, hi) = (x, y);
-                        let (s, e) = (self.up_first[lo as usize] as usize, self.up_first[lo as usize + 1] as usize);
-                        let target = self.rank[hi as usize];
-                        let k = s + self.up_to[s..e].binary_search_by_key(&target, |&w| self.rank[w as usize]).unwrap();
+                        let k = slot_in(&self.up_first, &self.up_to, &self.rank, self.up_to[i], self.up_to[j]).unwrap();
                         relax(i, j, k, z, fwd, bwd, fm, bm);
                     }
                 }
@@ -324,7 +310,7 @@ impl Cch {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.up_to.len() * (4 + 8 + 8 + 4 + 4) + self.n * 8 + self.tri.as_ref().map_or(0, |t| t.len() * 12)
+        self.up_to.len() * (4 + 8 + 8 + 4 + 4) + self.n * 8 + self.tri.as_ref().map_or(0, |t| t.len() * 16)
     }
 
     /// Cost and middle of the arc `a -> b` (`INF` if absent).

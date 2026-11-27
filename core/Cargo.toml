@@ -12,3 +12,7 @@ path = "src/bin/bench.rs"
 [[bin]]
 name = "bench_road"
 path = "src/bin/bench_road.rs"
+
+[[bin]]
+name = "bench_traffic"
+path = "src/bin/bench_traffic.rs"

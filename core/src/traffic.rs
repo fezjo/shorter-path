@@ -68,8 +68,8 @@ impl TrafficModel {
         let mut jitter = Vec::with_capacity(m);
         let mut geom = Vec::with_capacity(m);
         let mut by_geom: HashMap<u32, Vec<u32>> = HashMap::new();
-        for e in 0..m {
-            let (a, c) = (g.coord(tails[e]).unwrap(), g.coord(g.edge_head(e)).unwrap());
+        for (e, &tail) in tails.iter().enumerate() {
+            let (a, c) = (g.coord(tail).unwrap(), g.coord(g.edge_head(e)).unwrap());
             let mid = ((a.0 + c.0) / 2.0, (a.1 + c.1) / 2.0);
             let r = ((mid.0 - centre.0).powi(2) + (mid.1 - centre.1).powi(2)).sqrt();
             strength.push((0.2 + 0.8 / (1.0 + (r / r0).powi(2))) as f32);
