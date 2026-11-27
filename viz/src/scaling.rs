@@ -151,12 +151,10 @@ fn chart(ui: &mut egui::Ui, rows: &[ScalingRow]) {
     for (g, row) in rows.iter().enumerate() {
         let x0 = plot.left() + g as f32 * gw + gw * 0.1;
         let bw = gw * 0.8 / 5.0;
-        for i in 0..5 {
-            let v = row.expanded[i];
+        for (i, (&v, c)) in row.expanded.iter().zip(COLOURS.iter()).enumerate() {
             if !v.is_finite() {
                 continue;
             }
-            let c = COLOURS[i];
             let bar = Rect::from_min_max(Pos2::new(x0 + i as f32 * bw, y(v)), Pos2::new(x0 + (i + 1) as f32 * bw - 1.0, plot.bottom()));
             p.rect_filled(bar, 0.0, Color32::from_rgb(c[0], c[1], c[2]));
         }
