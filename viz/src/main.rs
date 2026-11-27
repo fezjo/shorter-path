@@ -1,6 +1,7 @@
 //! Shorter-paths visualizer: terrain painting with undo, start/goal placement, animated
 //! Dijkstra / A* / bidirectional Dijkstra / ALT, one or two panes (compare mode).
 mod roads;
+mod scaling;
 mod traffic;
 mod scenario;
 use scenario::Scenario;

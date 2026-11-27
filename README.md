@@ -110,6 +110,9 @@ timed and cross-checked: Dijkstra from each source, CH point-to-point, CH bucket
 
 Map data © OpenStreetMap contributors (ODbL).
 
+Roads mode also has a **Scaling** tab: the same random queries on every imported graph, a log-scale chart of
+average `expanded` per algorithm, query times and preprocessing (cached in `<cache>/scaling.tsv`).
+
 ## City traffic (third mode switch; demo 3)
 
 A city with **simulated** traffic (labelled as such in the UI; no real data). Needs an imported city, as above.

@@ -15,6 +15,7 @@ pub mod roadnet;
 pub mod search;
 pub mod road;
 pub mod rr;
+pub mod scaling;
 pub mod traffic;
 
 pub use search::{Mark, MarkKind, Search};

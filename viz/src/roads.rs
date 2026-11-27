@@ -85,6 +85,7 @@ enum RTab {
     Routes,
     Iso,
     Table,
+    Scaling,
 }
 
 struct Iso {
@@ -165,6 +166,7 @@ pub struct RoadView {
     table_job: Option<Job<TableResult>>,
     table: Option<TableResult>,
     pending_table: bool,
+    scaling: crate::scaling::ScalingPanel,
 }
 
 pub(crate) fn fmt_time(tenths: Cost) -> String {
@@ -225,6 +227,7 @@ impl RoadView {
             table_job: None,
             table: None,
             pending_table: false,
+            scaling: crate::scaling::ScalingPanel::new(),
         };
         if !v.cities.is_empty() {
             v.load_selected();
@@ -236,6 +239,10 @@ impl RoadView {
     pub fn demo(&mut self, kind: &str) {
         self.random_pair();
         match kind {
+            "scaling" => {
+                self.rtab = RTab::Scaling;
+                self.scaling.start_demo(150);
+            }
             "iso" => {
                 self.rtab = RTab::Iso;
                 self.pending_iso = self.start;
@@ -378,6 +385,7 @@ impl RoadView {
 
     /// Collect finished background work; returns true if the UI should repaint soon.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        self.scaling.tick(ctx);
         if self.alt_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
             let j = self.alt_job.take().unwrap();
             if let Ok((a, ms)) = j.handle.join() {
@@ -830,7 +838,7 @@ impl RoadView {
         ui.label(&self.load_msg);
         ui.separator();
         ui.horizontal(|ui| {
-            for (t, n) in [(RTab::Routes, "Routes"), (RTab::Iso, "Isochrones (PHAST)"), (RTab::Table, "Distance tables")] {
+            for (t, n) in [(RTab::Routes, "Routes"), (RTab::Iso, "Isochrones (PHAST)"), (RTab::Table, "Distance tables"), (RTab::Scaling, "Scaling")] {
                 ui.selectable_value(&mut self.rtab, t, n);
             }
         });
@@ -839,6 +847,7 @@ impl RoadView {
             RTab::Routes => self.side_routes(ui),
             RTab::Iso => self.side_iso(ui),
             RTab::Table => self.side_table(ui),
+            RTab::Scaling => self.scaling.side(ui),
         }
         self.side_about(ui);
     }
