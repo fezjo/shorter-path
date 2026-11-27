@@ -13,6 +13,7 @@ pub mod mapfile;
 pub mod phast;
 pub mod phast_grid;
 pub mod grid;
+pub mod hublabel;
 pub mod rng;
 pub mod roadnet;
 pub mod search;

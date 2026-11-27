@@ -14,6 +14,7 @@ use spcore::ch::{Ch, ChParams, ChSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use spcore::gen::{generate, random_map, MapKind};
 use spcore::graph::{Cost, INF};
+use spcore::hublabel::{order_by_ch, order_by_degree, HubLabels, HubQuery};
 use spcore::phast::Phast;
 use spcore::phast_grid::{pick_targets, PhastSearch};
 use spcore::grid::*;
@@ -32,10 +33,11 @@ enum Algo {
     Ara,
     Adaptive,
     Phast,
+    Hub,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 8] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST")];
+    const ALL: [(Algo, &'static str); 9] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -64,6 +66,8 @@ struct Params {
     /// targets are the cells nearest the goal (else random cells over the map)
     rphast_cluster: bool,
     rphast_seed: u64,
+    /// hub labels: importance order from a contraction hierarchy (else by degree)
+    hl_ch_order: bool,
 }
 
 /// eps values (percent) ARA* can start from; the schedule is this list from the chosen entry on.
@@ -75,7 +79,7 @@ fn ara_schedule(start: usize) -> Vec<u32> {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1 }
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1, hl_ch_order: true }
     }
 }
 
@@ -132,7 +136,28 @@ struct ChJob {
     params: ChParams,
 }
 
+/// Hub labels are only built for small maps (labels of ~100 entries per cell).
+const HL_MAX_CELLS: usize = 96 * 64;
+
+struct HlState {
+    hl: Arc<HubLabels>,
+    snapshot: Grid,
+    ch_order: bool,
+}
+
+struct HlJob {
+    handle: std::thread::JoinHandle<HubLabels>,
+    progress: Arc<AtomicUsize>,
+    total: usize,
+    snapshot: Grid,
+    ch_order: bool,
+}
+
 struct Pane {
+    hl: Option<HlState>,
+    hl_job: Option<HlJob>,
+    /// why this pane cannot run right now (for example a map that is too large)
+    blocked: Option<String>,
     ch: Option<ChState>,
     ch_job: Option<ChJob>,
     color: [u8; 3],
@@ -173,7 +198,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
+        Pane { hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -183,6 +208,17 @@ impl Pane {
     fn ensure_search(&mut self, grid: &Grid, start: u32, goal: u32) -> bool {
         if self.search.is_some() {
             return true;
+        }
+        self.blocked = None;
+        if self.algo == Algo::Hub {
+            if grid.w * grid.h > HL_MAX_CELLS {
+                self.blocked = Some(format!("hub labels are limited to {HL_MAX_CELLS} cells (about 96 x 64); this map has {}", grid.w * grid.h));
+                return false;
+            }
+            if !self.hl.as_ref().is_some_and(|h| h.snapshot.w == grid.w && h.snapshot.h == grid.h) {
+                self.start_hl_job(grid);
+                return false;
+            }
         }
         if matches!(self.algo, Algo::Ch | Algo::Phast) && !self.ch_ready(grid) {
             self.start_ch_job(grid);
@@ -213,6 +249,7 @@ impl Pane {
                 let st = self.adaptive.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(AdaptiveState::new(grid, goal)))).clone();
                 Box::new(AdaptiveAStar::new(g, start, goal, st))
             }
+            Algo::Hub => Box::new(HubQuery::new(self.hl.as_ref().unwrap().hl.clone(), start, goal)),
             Algo::Phast => {
                 let ch = self.ch.as_ref().unwrap().ch.clone();
                 let ph = self.phast.get_or_insert_with(|| Arc::new(Phast::new(&ch))).clone();
@@ -259,6 +296,37 @@ impl Pane {
         let (g, pr, prm) = (snapshot.clone(), progress.clone(), params.clone());
         let handle = std::thread::spawn(move || Ch::build_with_progress(&g, prm, |d, _| pr.store(d, Ordering::Relaxed)));
         self.ch_job = Some(ChJob { handle, progress, total: grid.w * grid.h, snapshot, params });
+    }
+
+    fn start_hl_job(&mut self, grid: &Grid) {
+        if self.hl_job.is_some() {
+            return;
+        }
+        let snapshot = grid.clone();
+        let ch_order = self.params.hl_ch_order;
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (g, pr) = (snapshot.clone(), progress.clone());
+        let handle = std::thread::spawn(move || {
+            let order = if ch_order { order_by_ch(&Ch::build(&g, ChParams::default())) } else { order_by_degree(&g, 1) };
+            HubLabels::build_with_progress(&g, &order, |k| pr.store(k, Ordering::Relaxed))
+        });
+        self.hl_job = Some(HlJob { handle, progress, total: grid.w * grid.h, snapshot, ch_order });
+    }
+
+    fn poll_hl_job(&mut self) -> bool {
+        if self.hl_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            let job = self.hl_job.take().unwrap();
+            if let Ok(hl) = job.handle.join() {
+                self.hl = Some(HlState { hl: Arc::new(hl), snapshot: job.snapshot, ch_order: job.ch_order });
+                self.reset();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn hl_stale(&self, grid: &Grid) -> bool {
+        self.hl.as_ref().is_some_and(|h| h.snapshot != *grid)
     }
 
     /// Collect a finished background build. Returns true if one finished.
@@ -318,6 +386,8 @@ enum Tool {
     Paint,
     SetStart,
     SetGoal,
+    /// show the hub label of the clicked cell
+    Inspect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -327,6 +397,7 @@ enum Drag {
     Goal,
     Paint,
     Pan,
+    Inspect,
 }
 
 struct App {
@@ -351,6 +422,8 @@ struct App {
     drag: Drag,
     drag_pane: usize,
     last_cell: Option<(i32, i32)>,
+    /// cell whose hub label is drawn
+    inspect: Option<u32>,
     // undo
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -400,6 +473,7 @@ impl App {
             drag: Drag::None,
             drag_pane: 0,
             last_cell: None,
+            inspect: None,
             undo: Vec::new(),
             redo: Vec::new(),
             stroke: Vec::new(),
@@ -489,6 +563,8 @@ impl App {
         for p in &mut self.panes {
             p.ch = None;
             p.phast = None;
+            p.hl = None;
+            p.hl_job = None;
             p.ch_job = None; // a running build keeps going in the background but its result is dropped
             p.alt = None;
             p.reset();
@@ -505,6 +581,7 @@ impl App {
             match p.algo {
                 Algo::Alt if alt_outdated => p.rebuild_alt(&grid),
                 Algo::Ch | Algo::Phast if ch_outdated => p.start_ch_job(&grid),
+                Algo::Hub if (p.hl.is_none() || p.hl_stale(&grid)) && grid.w * grid.h <= HL_MAX_CELLS => p.start_hl_job(&grid),
                 _ => {}
             }
             p.reset();
@@ -520,6 +597,8 @@ impl App {
             .filter(|p| p.active)
             .filter_map(|p| p.ch_job.as_ref().map(|j| format!("CH {}%", j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1))))
             .collect();
+        let mut jobs = jobs;
+        jobs.extend(self.panes.iter().filter(|p| p.active).filter_map(|p| p.hl_job.as_ref().map(|j| format!("hub labels {}%", j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1)))));
         (!jobs.is_empty()).then(|| format!("precomputing: {}", jobs.join(", ")))
     }
 
@@ -546,7 +625,7 @@ impl App {
         let mut any = false;
         for p in self.panes.iter_mut().filter(|p| p.active && !p.stopped) {
             if !p.ensure_search(grid, start, goal) {
-                any = true; // still precomputing
+                any |= p.blocked.is_none(); // still precomputing
                 continue;
             }
             let s = p.search.as_mut().unwrap();
@@ -1043,6 +1122,36 @@ impl App {
                     ui.label(format!("schedule: {}", sched.join(" > ")));
                     ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
                 }
+                if pane.algo == Algo::Hub {
+                    changed |= ui.checkbox(&mut pane.params.hl_ch_order, "importance order from a CH (else by degree, random ties)").changed();
+                    if let Some(m) = &pane.blocked {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), m);
+                    }
+                    if let Some(job) = &pane.hl_job {
+                        let done = job.progress.load(Ordering::Relaxed);
+                        ui.add(egui::ProgressBar::new(done as f32 / job.total.max(1) as f32).text(format!("labelling: {done} / {} hubs processed{}", job.total, if job.ch_order && done == 0 { " (ordering with a CH first)" } else { "" })));
+                    } else if ui.button(if pane.hl.is_some() { "Rebuild labels" } else { "Build labels" }).clicked() {
+                        pane.start_hl_job(&grid);
+                        reset = true;
+                    }
+                    if let Some(h) = &pane.hl {
+                        ui.label(format!(
+                            "{} order: avg label {:.1} entries (max {}), {:.2} MB, built in {:.0} ms; {} vertices visited, {} pruned ({:.0}%)",
+                            if h.ch_order { "CH" } else { "degree" },
+                            h.hl.avg_label_size(),
+                            h.hl.max_label_size(),
+                            h.hl.memory_bytes() as f64 / 1e6,
+                            h.hl.stats.build_us as f64 / 1000.0,
+                            h.hl.stats.visited,
+                            h.hl.stats.pruned,
+                            h.hl.stats.pruned as f64 * 100.0 / h.hl.stats.visited.max(1) as f64
+                        ));
+                    }
+                    if pane.hl_stale(&grid) {
+                        ui.colored_label(Color32::from_rgb(230, 60, 60), "labels stale: terrain changed since they were built. Rebuild.");
+                    }
+                    ui.label("Query = merge of the sorted out-label of the start and the in-label of the goal (blue / red = hubs scanned so far, yellow = best hub). Pick the \"Inspect label\" tool (Map & edit) and click or drag over cells to see their labels: the hubs are drawn with their distances. Small maps only.");
+                }
                 if pane.algo == Algo::Adaptive {
                     let stale = pane.adaptive.as_ref().is_some_and(|a| a.lock().unwrap().is_stale(&grid));
                     if stale {
@@ -1177,6 +1286,7 @@ impl App {
             ui.selectable_value(&mut self.tool, Tool::Paint, "Paint");
             ui.selectable_value(&mut self.tool, Tool::SetStart, "Set start");
             ui.selectable_value(&mut self.tool, Tool::SetGoal, "Set goal");
+            ui.selectable_value(&mut self.tool, Tool::Inspect, "Inspect label");
         });
         ui.label("The start/goal markers can also be dragged directly, whatever the tool.");
         ui.horizontal_wrapped(|ui| {
@@ -1324,6 +1434,8 @@ impl App {
                         Drag::Start
                     } else if down_l && (on(self.goal, self) || self.tool == Tool::SetGoal) {
                         Drag::Goal
+                    } else if down_l && self.tool == Tool::Inspect {
+                        Drag::Inspect
                     } else if down_l || down_r {
                         Drag::Paint
                     } else {
@@ -1347,6 +1459,9 @@ impl App {
                             self.reset_all();
                             self.restart_scenario();
                         }
+                    }
+                    Drag::Inspect if self.in_grid(c) => {
+                        self.inspect = Some(self.grid.id(c.0 as usize, c.1 as usize));
                     }
                     Drag::Paint => {
                         let t = if down_r { GRASS } else { self.brush };
@@ -1410,6 +1525,11 @@ impl App {
             let pane = &self.panes[i];
             let c = pane.color;
             let line = match &pane.search {
+                None if pane.hl_job.is_some() => {
+                    let j = pane.hl_job.as_ref().unwrap();
+                    format!("{}: building labels {}%", pane.algo.name(), j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1))
+                }
+                None if pane.blocked.is_some() => format!("{}: {}", pane.algo.name(), pane.blocked.as_deref().unwrap()),
                 None if pane.ch_job.is_some() => {
                     let j = pane.ch_job.as_ref().unwrap();
                     format!("{}: building hierarchy {}%", pane.algo.name(), j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1))
@@ -1454,6 +1574,27 @@ impl App {
                     for &&(u, w, _) in list.iter().step_by(stride) {
                         painter.line_segment([center(u), center(w)], stroke);
                     }
+                }
+            }
+            if let (Algo::Hub, Some(h), Some(v)) = (pane.algo, &pane.hl, self.inspect) {
+                if (v as usize) < h.hl.n && h.hl.n == self.grid.w * self.grid.h {
+                    let (out, inn) = (&h.hl.out[v as usize], &h.hl.inn[v as usize]);
+                    let maxd = out.iter().chain(inn.iter()).map(|e| e.dist).max().unwrap_or(1).max(1) as f32;
+                    let r = (cs * 0.45).clamp(3.0, 8.0);
+                    for e in out.iter() {
+                        let hc = center(h.hl.order[e.hub as usize]);
+                        let t = e.dist as f32 / maxd;
+                        let col = Color32::from_rgb((255.0 * (1.0 - t)) as u8, (230.0 * (1.0 - t * 0.5)) as u8, (60.0 + 195.0 * t) as u8);
+                        painter.line_segment([center(v), hc], egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 50)));
+                        painter.circle_filled(hc, r, col);
+                        painter.circle_stroke(hc, r, egui::Stroke::new(1.0, Color32::BLACK));
+                        if cs >= 18.0 {
+                            painter.text(hc + Vec2::new(r, -r), egui::Align2::LEFT_BOTTOM, format!("{:.1}", e.dist as f64 / 100_000.0), egui::FontId::proportional(11.0), Color32::WHITE);
+                        }
+                    }
+                    let (x, y) = self.grid.xy(v);
+                    painter.circle_stroke(center(v), r + 3.0, egui::Stroke::new(2.0, Color32::WHITE));
+                    painter.text(rect.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, format!("label of ({x},{y}): {} out-hubs, {} in-hubs (yellow = near, blue = far)", out.len(), inn.len()), egui::FontId::proportional(14.0), Color32::WHITE);
                 }
             }
             if pane.algo == Algo::Phast && pane.params.rphast {
@@ -1530,6 +1671,7 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
         "ara" => vec![Algo::AStar, Algo::Ara],
         "adaptive" => vec![Algo::AStar, Algo::Adaptive],
         "phast" => vec![Algo::Phast, Algo::Phast],
+        "hub" => vec![Algo::Hub],
         _ => return None,
     })
 }
@@ -1555,7 +1697,8 @@ impl App {
                 if self.dbg.demo.as_deref() == Some("phast") {
                     self.panes[0].params.rphast = false;
                 }
-                let mut g = generate(MapKind::Noise, 96, 64, 5, 0);
+                let (gw, gh) = if self.dbg.demo.as_deref() == Some("hub") { (64, 64) } else { (96, 64) };
+                let mut g = generate(MapKind::Noise, gw, gh, 5, 0);
                 g.corner_cutting = false;
                 self.grid = g;
                 self.place_default_endpoints();
@@ -1569,6 +1712,13 @@ impl App {
                     }
                     self.terrain_dirty = true;
                     self.reset_all();
+                }
+                if self.dbg.demo.as_deref() == Some("hub") {
+                    let mut c = self.grid.id(32, 32);
+                    while self.grid.terrain(c) == WALL {
+                        c += 1;
+                    }
+                    self.inspect = Some(c);
                 }
                 self.precompute();
                 self.run_after_precompute = true;
@@ -1584,7 +1734,7 @@ impl App {
                 self.run_after_precompute = true;
             }
         }
-        if self.run_after_precompute && self.panes.iter().all(|p| p.ch_job.is_none()) {
+        if self.run_after_precompute && self.panes.iter().all(|p| p.ch_job.is_none() && p.hl_job.is_none()) {
             self.run_after_precompute = false;
             self.run_to_end();
         }
@@ -1661,10 +1811,10 @@ impl eframe::App for App {
         }
         let mut building = false;
         for p in &mut self.panes {
-            if p.poll_ch_job() {
+            if p.poll_ch_job() | p.poll_hl_job() {
                 ctx.request_repaint();
             }
-            building |= p.ch_job.is_some();
+            building |= p.ch_job.is_some() | p.hl_job.is_some();
         }
         if building {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

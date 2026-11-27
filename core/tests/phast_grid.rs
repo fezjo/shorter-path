@@ -48,8 +48,8 @@ fn animated_phast_and_rphast_match_dijkstra_and_core_phast() {
                 assert!(sel.set.len() <= n);
                 assert!(r.sweep_len() == sel.set.len());
                 // every value the sweep computed is a valid upper bound and never below the truth
-                for v in 0..n {
-                    assert!(r.d[v] >= truth[v]);
+                for (dv, tv) in r.d.iter().zip(&truth) {
+                    assert!(dv >= tv);
                 }
             }
         }
