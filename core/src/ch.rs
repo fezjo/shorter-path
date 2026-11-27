@@ -16,6 +16,7 @@
 //! the remaining graph gets denser.
 use crate::astar::Stats;
 use crate::graph::{Cost, Graph, INF};
+use crate::scratch::ScratchVec;
 use crate::search::{Mark, MarkKind, Search};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -302,25 +303,25 @@ impl Ch {
 }
 
 struct Side {
-    dist: Vec<Cost>,
-    parent: Vec<u32>,
+    dist: ScratchVec<Cost>,
+    parent: ScratchVec<u32>,
     /// middle of the edge (parent -> v) in this side's orientation
-    pmid: Vec<u32>,
-    closed: Vec<bool>,
-    stalled: Vec<bool>,
-    order: Vec<u32>,
+    pmid: ScratchVec<u32>,
+    closed: ScratchVec<bool>,
+    stalled: ScratchVec<bool>,
+    order: ScratchVec<u32>,
     heap: BinaryHeap<Reverse<(Cost, u32)>>,
 }
 
 impl Side {
     fn new(n: usize, root: u32) -> Self {
         let mut s = Side {
-            dist: vec![INF; n],
-            parent: vec![NONE; n],
-            pmid: vec![NONE; n],
-            closed: vec![false; n],
-            stalled: vec![false; n],
-            order: vec![NONE; n],
+            dist: ScratchVec::new(n, INF),
+            parent: ScratchVec::new(n, NONE),
+            pmid: ScratchVec::new(n, NONE),
+            closed: ScratchVec::new(n, false),
+            stalled: ScratchVec::new(n, false),
+            order: ScratchVec::new(n, NONE),
             heap: BinaryHeap::new(),
         };
         s.dist[root as usize] = 0;

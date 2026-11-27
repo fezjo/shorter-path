@@ -1300,7 +1300,7 @@ impl App {
         };
         // title: algorithm names in their pane colours
         let mut ty = 6.0;
-        for &i in &drawn {
+        for &i in drawn.iter().filter(|_| self.scn.is_none()) {
             let pane = &self.panes[i];
             let c = pane.color;
             let line = match &pane.search {
@@ -1412,6 +1412,14 @@ impl DebugHook {
 }
 
 impl App {
+    /// Debug hook helper: commit the current stroke as an undoable edit.
+    fn end_stroke_for_demo(&mut self) {
+        if !self.stroke.is_empty() {
+            let st = std::mem::take(&mut self.stroke);
+            self.push_edit(Edit::Cells(st));
+        }
+    }
+
     fn debug_hook(&mut self, ctx: &egui::Context) {
         if self.dbg.mode_roads && self.mode != Mode::Roads {
             self.mode = Mode::Roads;
@@ -1423,15 +1431,64 @@ impl App {
                     r.demo(self.dbg.demo.as_deref().unwrap_or("routes"));
                 }
             } else {
-                while self.panes.len() < 5 {
-                    let slot = self.panes.len();
-                    let mut p = Pane::new(default_algo(slot), slot);
-                    p.active = true;
-                    self.panes.push(p);
+                let kind = self.dbg.demo.clone().unwrap_or_default();
+                let add = |me: &mut Self, n: usize| {
+                    while me.panes.len() < n {
+                        let slot = me.panes.len();
+                        let mut p = Pane::new(default_algo(slot), slot);
+                        p.active = true;
+                        me.panes.push(p);
+                    }
+                };
+                match kind.as_str() {
+                    "scenario" => {
+                        // robot walks while walls appear in front of it
+                        let mut sc = Scenario::new(&self.grid, self.start, self.goal);
+                        for step in 0..60 {
+                            if step == 10 || step == 25 {
+                                let plan = sc.dstar.plan(500);
+                                if let Some(&c) = plan.get(12) {
+                                    let (x, y) = self.grid.xy(c);
+                                    for dy in -3i32..=3 {
+                                        let (xx, yy) = (x as i32, y as i32 + dy);
+                                        if yy >= 0 && (yy as usize) < self.grid.h {
+                                            self.grid.set(xx as usize, yy as usize, WALL);
+                                        }
+                                    }
+                                }
+                            }
+                            sc.tick(&self.grid);
+                        }
+                        self.scn = Some(sc);
+                        self.panes[0].overlay_dirty = true;
+                    }
+                    "ch" => {
+                        self.panes[0].algo = Algo::Ch;
+                        self.show_shortcuts = true;
+                        self.precompute();
+                        self.run_after_precompute = true;
+                    }
+                    "panes" => {
+                        add(self, 3);
+                        self.panes[1].stopped = true;
+                        self.panes[2].hidden = true;
+                        self.run_to_end();
+                    }
+                    "undo" => {
+                        for i in 0..3 {
+                            self.stroke.clear();
+                            self.paint_at((20 + i * 6, 30), WALL);
+                            self.end_stroke_for_demo();
+                        }
+                        self.do_undo();
+                    }
+                    _ => {
+                        add(self, 5);
+                        self.overlaid = true;
+                        self.precompute();
+                        self.run_after_precompute = true;
+                    }
                 }
-                self.overlaid = true;
-                self.precompute();
-                self.run_after_precompute = true;
             }
         }
         if self.run_after_precompute && self.panes.iter().all(|p| p.ch_job.is_none()) {

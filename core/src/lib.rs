@@ -14,7 +14,7 @@ pub mod rng;
 pub mod roadnet;
 pub mod search;
 pub mod road;
-pub mod rr;
+pub mod scratch;
 pub mod traffic;
 
 pub use search::{Mark, MarkKind, Search};

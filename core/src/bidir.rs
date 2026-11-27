@@ -3,6 +3,7 @@
 //! meeting vertex. A queue top that is stale is discarded before it is read.
 use crate::astar::Stats;
 use crate::graph::{Cost, Graph, INF};
+use crate::scratch::ScratchVec;
 use crate::search::{Mark, MarkKind, Search};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -11,20 +12,20 @@ use std::time::Instant;
 const NONE: u32 = u32::MAX;
 
 struct Side {
-    g: Vec<Cost>,
-    parent: Vec<u32>,
-    closed: Vec<bool>,
-    order: Vec<u32>,
+    g: ScratchVec<Cost>,
+    parent: ScratchVec<u32>,
+    closed: ScratchVec<bool>,
+    order: ScratchVec<u32>,
     heap: BinaryHeap<Reverse<(Cost, u32)>>,
 }
 
 impl Side {
     fn new(n: usize, root: u32) -> Self {
         let mut s = Side {
-            g: vec![INF; n],
-            parent: vec![NONE; n],
-            closed: vec![false; n],
-            order: vec![NONE; n],
+            g: ScratchVec::new(n, INF),
+            parent: ScratchVec::new(n, NONE),
+            closed: ScratchVec::new(n, false),
+            order: ScratchVec::new(n, NONE),
             heap: BinaryHeap::new(),
         };
         s.g[root as usize] = 0;
