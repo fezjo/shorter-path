@@ -1,0 +1,1563 @@
+//! Shortest-path visualizer: terrain painting with undo, start/goal placement, animated
+//! Dijkstra / A* / bidirectional Dijkstra / ALT, one or two panes (compare mode).
+mod roads;
+mod scenario;
+use scenario::Scenario;
+
+use eframe::egui::{self, Color32, ColorImage, Key, Modifiers, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
+use spcore::alt::{Alt, LandmarkStrategy};
+use spcore::astar::AStar;
+use spcore::bidir::BiDijkstra;
+use spcore::ch::{Ch, ChParams, ChSearch};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use spcore::gen::{generate, random_map, MapKind};
+use spcore::graph::{Cost, INF};
+use spcore::grid::*;
+use spcore::search::{Mark, MarkKind, Search};
+use std::sync::Arc;
+
+type Heur = Box<dyn Fn(u32) -> Cost>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Algo {
+    Dijkstra,
+    AStar,
+    Bidir,
+    Alt,
+    Ch,
+}
+
+impl Algo {
+    const ALL: [(Algo, &'static str); 5] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH")];
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|a| a.0 == self).unwrap().1
+    }
+}
+
+/// Per-pane algorithm parameters.
+#[derive(Clone)]
+struct Params {
+    /// heuristic multiplier in percent (A*, ALT). 100 = exact; above 100 is faster but inexact.
+    weight_pct: u32,
+    /// among equal f, expand the larger g first
+    prefer_larger_g: bool,
+    alt_k: usize,
+    alt_strategy: LandmarkStrategy,
+    /// combine the landmark bound with the octile heuristic (max)
+    alt_with_octile: bool,
+    /// contraction hierarchy build parameters (a change needs a rebuild)
+    ch: ChParams,
+    /// stall-on-demand in the CH query
+    ch_stall: bool,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true }
+    }
+}
+
+struct AltState {
+    alt: Arc<Alt>,
+    /// terrain at preprocessing time, to detect cost decreases
+    snapshot: Grid,
+    k: usize,
+    strategy: LandmarkStrategy,
+}
+
+/// Order in which new panes get their algorithm: simplest and slowest first, so adding panes
+/// during a lecture tells the story from the baseline upwards.
+const ALGO_ORDER: [Algo; 5] = [Algo::Dijkstra, Algo::Bidir, Algo::AStar, Algo::Alt, Algo::Ch];
+
+fn default_algo(slot: usize) -> Algo {
+    ALGO_ORDER[slot % ALGO_ORDER.len()]
+}
+
+/// Distinct colour for any pane number (golden-angle hues, starting at blue).
+fn pane_color(slot: usize) -> [u8; 3] {
+    let h = (0.6 + slot as f32 * 0.618_034).fract() * 6.0;
+    let (s, v) = (0.7, 0.95);
+    let f = h - h.floor();
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let (r, g, b) = match h as u32 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
+}
+
+fn pane_label(slot: usize) -> String {
+    let letter = (b'A' + (slot % 26) as u8) as char;
+    if slot < 26 { letter.to_string() } else { format!("{letter}{}", slot / 26) }
+}
+
+struct ChState {
+    ch: Arc<Ch>,
+    /// terrain the hierarchy was built on
+    snapshot: Grid,
+    params: ChParams,
+}
+
+struct ChJob {
+    handle: std::thread::JoinHandle<Ch>,
+    progress: Arc<AtomicUsize>,
+    total: usize,
+    snapshot: Grid,
+    params: ChParams,
+}
+
+struct Pane {
+    ch: Option<ChState>,
+    ch_job: Option<ChJob>,
+    color: [u8; 3],
+    /// slot is in use (removed panes keep their settings so adding one back restores them)
+    active: bool,
+    /// not simulated (saves CPU); keeps its last result on screen
+    stopped: bool,
+    /// not drawn and its settings box is collapsed; still simulated
+    hidden: bool,
+    algo: Algo,
+    params: Params,
+    search: Option<Box<dyn Search>>,
+    marks: Vec<Mark>,
+    overlay_tex: Option<TextureHandle>,
+    overlay_dirty: bool,
+    alt: Option<AltState>,
+}
+
+/// "98.20", or "98.20 (+3.1%)" when longer than the best route found by any pane.
+fn route_text(cost: Cost, best: Option<Cost>) -> String {
+    let len = cost as f64 / 100_000.0;
+    match best {
+        Some(b) if cost > b => format!("{len:.2} (+{:.1}%)", (cost - b) as f64 * 100.0 / b as f64),
+        Some(_) => format!("{len:.2} (best)"),
+        None => format!("{len:.2}"),
+    }
+}
+
+impl Pane {
+    /// Length of the route found, once the search has finished.
+    fn route(&self) -> Option<Cost> {
+        self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
+    }
+    fn new(algo: Algo, idx: usize) -> Self {
+        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None }
+    }
+    fn reset(&mut self) {
+        self.search = None;
+        self.overlay_dirty = true;
+    }
+    /// Create the search if missing. Returns false while a precomputation is still running.
+    fn ensure_search(&mut self, grid: &Grid, start: u32, goal: u32) -> bool {
+        if self.search.is_some() {
+            return true;
+        }
+        if self.algo == Algo::Ch && !self.ch_ready(grid) {
+            self.start_ch_job(grid);
+            return false;
+        }
+        let g = Arc::new(grid.clone());
+        let w = self.params.weight_pct as u64;
+        let weigh = move |h: Heur| -> Heur {
+            if w == 100 {
+                h
+            } else {
+                Box::new(move |u| h(u) * w / 100)
+            }
+        };
+        let s: Box<dyn Search> = match self.algo {
+            Algo::Dijkstra => {
+                let mut a = AStar::new(g, start, goal, Box::new(|_| 0u64) as Heur);
+                a.prefer_larger_g = self.params.prefer_larger_g;
+                Box::new(a)
+            }
+            Algo::AStar => {
+                let mut a = AStar::new(g, start, goal, weigh(Box::new(grid.heuristic_owned(goal))));
+                a.prefer_larger_g = self.params.prefer_larger_g;
+                Box::new(a)
+            }
+            Algo::Bidir => Box::new(BiDijkstra::new(g, start, goal)),
+            Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
+            Algo::Alt => {
+                self.ensure_alt(grid);
+                let alt = self.alt.as_ref().unwrap().alt.clone();
+                let base: Heur = if self.params.alt_with_octile { Box::new(grid.heuristic_owned(goal)) } else { Box::new(|_| 0) };
+                let h: Heur = Box::new(alt.heuristic(goal, base));
+                let mut a = AStar::new(g, start, goal, weigh(h));
+                a.prefer_larger_g = self.params.prefer_larger_g;
+                Box::new(a)
+            }
+        };
+        self.search = Some(s);
+        self.overlay_dirty = true;
+        true
+    }
+
+    fn ch_ready(&self, grid: &Grid) -> bool {
+        self.ch.as_ref().is_some_and(|c| c.snapshot.w == grid.w && c.snapshot.h == grid.h)
+    }
+
+    /// The hierarchy was built on different terrain: queries answer for the old map.
+    fn ch_stale(&self, grid: &Grid) -> bool {
+        self.ch.as_ref().is_some_and(|c| c.snapshot != *grid)
+    }
+
+    fn start_ch_job(&mut self, grid: &Grid) {
+        if self.ch_job.is_some() {
+            return;
+        }
+        let snapshot = grid.clone();
+        let params = self.params.ch.clone();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (g, pr, prm) = (snapshot.clone(), progress.clone(), params.clone());
+        let handle = std::thread::spawn(move || Ch::build_with_progress(&g, prm, |d, _| pr.store(d, Ordering::Relaxed)));
+        self.ch_job = Some(ChJob { handle, progress, total: grid.w * grid.h, snapshot, params });
+    }
+
+    /// Collect a finished background build. Returns true if one finished.
+    fn poll_ch_job(&mut self) -> bool {
+        if self.ch_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            let job = self.ch_job.take().unwrap();
+            if let Ok(ch) = job.handle.join() {
+                self.ch = Some(ChState { ch: Arc::new(ch), snapshot: job.snapshot, params: job.params });
+                self.reset();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// (Re)build landmark tables if missing or if k / strategy changed.
+    fn ensure_alt(&mut self, grid: &Grid) {
+        let ok = self.alt.as_ref().is_some_and(|a| a.k == self.params.alt_k && a.strategy == self.params.alt_strategy && a.snapshot.w == grid.w && a.snapshot.h == grid.h);
+        if !ok {
+            self.rebuild_alt(grid);
+        }
+    }
+    fn rebuild_alt(&mut self, grid: &Grid) {
+        let alt = Alt::build(grid, self.params.alt_k, self.params.alt_strategy, true);
+        self.alt = Some(AltState { alt: Arc::new(alt), snapshot: grid.clone(), k: self.params.alt_k, strategy: self.params.alt_strategy });
+        self.reset();
+    }
+    fn alt_stale(&self, grid: &Grid) -> bool {
+        self.alt.as_ref().is_some_and(|a| a.snapshot.w != grid.w || a.snapshot.h != grid.h || costs_decreased(&a.snapshot, grid))
+    }
+}
+
+enum Edit {
+    /// (cell, old, new)
+    Cells(Vec<(u32, u16, u16)>),
+    Endpoints { from: (u32, u32), to: (u32, u32) },
+    /// a whole-map change; undo and redo swap this with the current state
+    Map(Box<(Grid, u32, u32)>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Grid,
+    Roads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Algo,
+    Edit,
+    View,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Paint,
+    SetStart,
+    SetGoal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    None,
+    Start,
+    Goal,
+    Paint,
+    Pan,
+}
+
+struct App {
+    grid: Grid,
+    start: u32,
+    goal: u32,
+    panes: Vec<Pane>,
+    /// draw all visible panes on one map instead of side by side
+    overlaid: bool,
+    tool: Tool,
+    mode: Mode,
+    roads: Option<roads::RoadView>,
+    /// debugging aid: VIZ_MODE / VIZ_DEMO / VIZ_SCREENSHOT environment variables
+    dbg: DebugHook,
+    tab: Tab,
+    scn: Option<Scenario>,
+    run_after_precompute: bool,
+    running: bool,
+    speed: f32,
+    brush: u16,
+    brush_size: usize,
+    drag: Drag,
+    drag_pane: usize,
+    last_cell: Option<(i32, i32)>,
+    // undo
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    stroke: Vec<(u32, u16, u16)>,
+    endpoints_before: (u32, u32),
+    // view
+    zoom: f32,
+    pan: Vec2,
+    show_closed: bool,
+    show_frontier: bool,
+    show_path: bool,
+    show_landmarks: bool,
+    show_rank: bool,
+    show_shortcuts: bool,
+    shortcut_cap: usize,
+    gen_w: usize,
+    gen_h: usize,
+    gen_walls: usize,
+    gen_seed: u64,
+    gen_kind: MapKind,
+    file_path: String,
+    file_msg: String,
+    terrain_tex: Option<TextureHandle>,
+    terrain_dirty: bool,
+}
+
+impl App {
+    fn new() -> Self {
+        let mut a = App {
+            start: 0,
+            goal: 0,
+            grid: random_map(96, 64, 1, 15),
+            panes: vec![Pane::new(default_algo(0), 0)],
+            mode: Mode::Grid,
+            roads: None,
+            dbg: DebugHook::from_env(),
+            tab: Tab::Algo,
+            overlaid: false,
+            tool: Tool::Paint,
+            scn: None,
+            run_after_precompute: false,
+            running: false,
+            speed: 1.5,
+            brush: WALL,
+            brush_size: 2,
+            drag: Drag::None,
+            drag_pane: 0,
+            last_cell: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            stroke: Vec::new(),
+            endpoints_before: (0, 0),
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            show_closed: true,
+            show_frontier: true,
+            show_path: true,
+            show_landmarks: true,
+            show_rank: true,
+            show_shortcuts: false,
+            shortcut_cap: 2000,
+            gen_w: 96,
+            gen_h: 64,
+            gen_walls: 15,
+            gen_seed: 1,
+            gen_kind: MapKind::RandomWalls,
+            file_path: "map.txt".into(),
+            file_msg: String::new(),
+            terrain_tex: None,
+            terrain_dirty: true,
+        };
+        a.place_default_endpoints();
+        a
+    }
+
+    fn place_default_endpoints(&mut self) {
+        let (w, h) = (self.grid.w, self.grid.h);
+        self.start = self.grid.id(w / 8, h / 2);
+        self.goal = self.grid.id(w - 1 - w / 8, h / 2);
+        for id in [self.start, self.goal] {
+            let (x, y) = self.grid.xy(id);
+            if self.grid.terrain(id) == WALL {
+                self.grid.set(x, y, GRASS);
+            }
+        }
+    }
+
+    fn reset_all(&mut self) {
+        self.running = false;
+        for p in &mut self.panes {
+            p.reset();
+        }
+    }
+
+    fn restart_scenario(&mut self) {
+        if self.scn.is_some() {
+            self.scn = Some(Scenario::new(&self.grid, self.start, self.goal));
+            self.panes[0].overlay_dirty = true;
+        }
+    }
+
+    fn tick_scenario(&mut self) {
+        if let Some(mut s) = self.scn.take() {
+            if s.compatible(&self.grid) {
+                s.tick(&self.grid);
+            } else {
+                s = Scenario::new(&self.grid, self.start, self.goal);
+            }
+            self.scn = Some(s);
+            self.panes[0].overlay_dirty = true;
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if let Some(s) = &mut self.scn {
+            s.running = !s.running;
+        } else {
+            self.running = !self.running;
+        }
+    }
+
+    fn do_step(&mut self) {
+        if self.scn.is_some() {
+            self.tick_scenario();
+        } else {
+            self.running = false;
+            self.advance(1);
+        }
+    }
+
+    /// Forget all precomputed data (ALT tables, CH hierarchies), so the next run includes the
+    /// preprocessing time: a race where precomputation counts.
+    fn clean_reset(&mut self) {
+        for p in &mut self.panes {
+            p.ch = None;
+            p.ch_job = None; // a running build keeps going in the background but its result is dropped
+            p.alt = None;
+            p.reset();
+        }
+        self.running = false;
+    }
+
+    /// Build everything the active panes need now, so a following run shows queries only.
+    fn precompute(&mut self) {
+        let grid = self.grid.clone();
+        for p in self.panes.iter_mut().filter(|p| p.active) {
+            let alt_outdated = p.alt.as_ref().is_none_or(|a| a.snapshot != grid || a.k != p.params.alt_k || a.strategy != p.params.alt_strategy);
+            let ch_outdated = p.ch.is_none() || p.ch_stale(&grid);
+            match p.algo {
+                Algo::Alt if alt_outdated => p.rebuild_alt(&grid),
+                Algo::Ch if ch_outdated => p.start_ch_job(&grid),
+                _ => {}
+            }
+            p.reset();
+        }
+        self.running = false;
+    }
+
+    /// Progress text of running precomputations, if any.
+    fn precompute_status(&self) -> Option<String> {
+        let jobs: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|p| p.active)
+            .filter_map(|p| p.ch_job.as_ref().map(|j| format!("CH {}%", j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1))))
+            .collect();
+        (!jobs.is_empty()).then(|| format!("precomputing: {}", jobs.join(", ")))
+    }
+
+    fn do_reset(&mut self) {
+        if self.scn.is_some() {
+            self.restart_scenario();
+        } else {
+            self.reset_all();
+        }
+    }
+
+    /// Panes that are in use and not hidden.
+    fn shown(&self) -> Vec<usize> {
+        (0..self.panes.len()).filter(|&i| self.panes[i].active && !self.panes[i].hidden).collect()
+    }
+
+    /// Shortest route found so far by any active pane.
+    fn best_route(&self) -> Option<Cost> {
+        self.panes.iter().filter(|p| p.active).filter_map(|p| p.route()).min()
+    }
+
+    fn advance(&mut self, steps: usize) {
+        let (grid, start, goal) = (&self.grid, self.start, self.goal);
+        let mut any = false;
+        for p in self.panes.iter_mut().filter(|p| p.active && !p.stopped) {
+            if !p.ensure_search(grid, start, goal) {
+                any = true; // still precomputing
+                continue;
+            }
+            let s = p.search.as_mut().unwrap();
+            for _ in 0..steps {
+                if !s.step() {
+                    break;
+                }
+            }
+            p.overlay_dirty = true;
+            any |= !s.finished();
+        }
+        self.running = self.running && any;
+    }
+
+    fn run_to_end(&mut self) {
+        for p in self.panes.iter_mut().filter(|p| p.active && !p.stopped) {
+            if p.ensure_search(&self.grid, self.start, self.goal) {
+                p.search.as_mut().unwrap().run();
+                p.overlay_dirty = true;
+            }
+        }
+        self.running = false;
+    }
+
+    // ---- undo / redo ----
+    fn push_edit(&mut self, e: Edit) {
+        self.undo.push(e);
+        if self.undo.len() > 300 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn apply(&mut self, e: Edit, undoing: bool) -> Edit {
+        self.terrain_dirty = true;
+        self.reset_all();
+        match e {
+            Edit::Cells(cells) => {
+                for &(id, old, new) in &self.order(&cells, undoing) {
+                    let (x, y) = self.grid.xy(id);
+                    self.grid.set(x, y, if undoing { old } else { new });
+                }
+                Edit::Cells(cells)
+            }
+            Edit::Endpoints { from, to } => {
+                let (s, g) = if undoing { from } else { to };
+                self.start = s;
+                self.goal = g;
+                Edit::Endpoints { from, to }
+            }
+            Edit::Map(b) => {
+                let (g, s, t) = *b;
+                let old = (std::mem::replace(&mut self.grid, g), self.start, self.goal);
+                self.start = s;
+                self.goal = t;
+                Edit::Map(Box::new(old))
+            }
+        }
+    }
+
+    fn order(&self, cells: &[(u32, u16, u16)], undoing: bool) -> Vec<(u32, u16, u16)> {
+        if undoing {
+            cells.iter().rev().copied().collect()
+        } else {
+            cells.to_vec()
+        }
+    }
+
+    fn do_undo(&mut self) {
+        if let Some(e) = self.undo.pop() {
+            let e = self.apply(e, true);
+            self.redo.push(e);
+        }
+    }
+    fn do_redo(&mut self) {
+        if let Some(e) = self.redo.pop() {
+            let e = self.apply(e, false);
+            self.undo.push(e);
+        }
+    }
+
+    /// Replace the whole map (new map / corner-cutting toggle), undoably.
+    fn replace_map(&mut self, new_grid: Grid, keep_endpoints: bool) {
+        let old = Box::new((self.grid.clone(), self.start, self.goal));
+        self.grid = new_grid;
+        if !keep_endpoints {
+            self.place_default_endpoints();
+        }
+        self.terrain_dirty = true;
+        self.reset_all();
+        self.push_edit(Edit::Map(old));
+    }
+
+    fn end_stroke(&mut self) {
+        if !self.stroke.is_empty() {
+            let s = std::mem::take(&mut self.stroke);
+            self.push_edit(Edit::Cells(s));
+        }
+        let now = (self.start, self.goal);
+        if now != self.endpoints_before && self.drag != Drag::Paint {
+            self.push_edit(Edit::Endpoints { from: self.endpoints_before, to: now });
+        }
+    }
+
+    // ---- geometry ----
+    fn cell_size(&self, rect: Rect) -> f32 {
+        (rect.width() / self.grid.w as f32).min(rect.height() / self.grid.h as f32) * self.zoom
+    }
+    fn origin(&self, rect: Rect) -> Pos2 {
+        let cs = self.cell_size(rect);
+        let size = Vec2::new(cs * self.grid.w as f32, cs * self.grid.h as f32);
+        rect.center() - size / 2.0 + self.pan
+    }
+    fn cell_at(&self, rect: Rect, p: Pos2) -> (i32, i32) {
+        let cs = self.cell_size(rect);
+        let o = self.origin(rect);
+        (((p.x - o.x) / cs).floor() as i32, ((p.y - o.y) / cs).floor() as i32)
+    }
+    fn in_grid(&self, c: (i32, i32)) -> bool {
+        c.0 >= 0 && c.1 >= 0 && (c.0 as usize) < self.grid.w && (c.1 as usize) < self.grid.h
+    }
+
+    fn paint_at(&mut self, c: (i32, i32), terrain: u16) {
+        let r = self.brush_size as i32 - 1;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let (x, y) = (c.0 + dx, c.1 + dy);
+                if !self.in_grid((x, y)) {
+                    continue;
+                }
+                let id = self.grid.id(x as usize, y as usize);
+                if terrain == WALL && (id == self.start || id == self.goal || self.scn.as_ref().is_some_and(|s| s.robot == id)) {
+                    continue;
+                }
+                let old = self.grid.terrain(id);
+                if old != terrain {
+                    self.stroke.push((id, old, terrain));
+                    self.grid.set(x as usize, y as usize, terrain);
+                    self.terrain_dirty = true;
+                    self.reset_all();
+                }
+            }
+        }
+    }
+
+    fn rebuild_terrain(&mut self, ctx: &egui::Context) {
+        let pix: Vec<Color32> = self
+            .grid
+            .cells
+            .iter()
+            .map(|&t| {
+                let c = PALETTE.iter().find(|p| p.1 == t).map(|p| p.2).unwrap_or([255, 0, 255]);
+                Color32::from_rgb(c[0], c[1], c[2])
+            })
+            .collect();
+        let img = ColorImage { size: [self.grid.w, self.grid.h], pixels: pix };
+        self.terrain_tex = Some(ctx.load_texture("terrain", img, TextureOptions::NEAREST));
+        self.terrain_dirty = false;
+    }
+
+    fn rebuild_overlay(&mut self, ctx: &egui::Context, i: usize) {
+        let (w, h) = (self.grid.w, self.grid.h);
+        let (sc, sf) = (self.show_closed, self.show_frontier);
+        if i == 0 {
+            if let Some(scn) = &self.scn {
+                let d = &scn.dstar;
+                let mut pix = vec![Color32::TRANSPARENT; w * h];
+                for (v, px) in pix.iter_mut().enumerate() {
+                    let fresh = d.expanded_in[v] == d.batch && d.stats.expanded > 0;
+                    *px = match d.state(v as u32) {
+                        spcore::dstar::VState::Unseen => Color32::TRANSPARENT,
+                        _ if fresh => Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                        spcore::dstar::VState::Consistent => Color32::from_rgba_unmultiplied(0, 170, 170, 90),
+                        spcore::dstar::VState::Over => Color32::from_rgba_unmultiplied(255, 220, 0, 190),
+                        spcore::dstar::VState::Under => Color32::from_rgba_unmultiplied(255, 40, 40, 200),
+                    };
+                }
+                let img = ColorImage { size: [w, h], pixels: pix };
+                self.panes[0].overlay_tex = Some(ctx.load_texture("overlay0", img, TextureOptions::NEAREST));
+                self.panes[0].overlay_dirty = false;
+                return;
+            }
+        }
+        let alpha = if self.overlaid { 80 } else { 160 };
+        let open_alpha = if self.overlaid { 140 } else { 230 };
+        let show_rank = self.show_rank;
+        let grid = &self.grid;
+        let pane = &mut self.panes[i];
+        let col = pane.color;
+        let mut pix = vec![Color32::TRANSPARENT; w * h];
+        if let (true, Algo::Ch, Some(c)) = (show_rank, pane.algo, &pane.ch) {
+            if c.ch.n == w * h {
+                let n = c.ch.n.max(1) as f32;
+                for (v, px) in pix.iter_mut().enumerate() {
+                    if grid.cells[v] != WALL {
+                        let t = c.ch.rank[v] as f32 / n;
+                        // dark purple -> bright yellow
+                        *px = Color32::from_rgba_unmultiplied((40.0 + 215.0 * t) as u8, (10.0 + 220.0 * t * t) as u8, (90.0 * (1.0 - t)) as u8 + 20, 140);
+                    }
+                }
+            }
+        }
+        if let Some(s) = &pane.search {
+            s.marks(&mut pane.marks);
+            for (px, m) in pix.iter_mut().zip(&pane.marks) {
+                let [r, g, b] = col;
+                let shade = |t: f32| 0.45 + 0.55 * t; // later settled = brighter
+                let mix = |c: u8| ((c as u16 + 255) / 2) as u8;
+                *px = match m.kind {
+                    MarkKind::Closed if sc => {
+                        let k = shade(m.t);
+                        Color32::from_rgba_unmultiplied((r as f32 * k) as u8, (g as f32 * k) as u8, (b as f32 * k) as u8, alpha)
+                    }
+                    MarkKind::ClosedBack if sc => {
+                        let k = shade(m.t);
+                        Color32::from_rgba_unmultiplied((b as f32 * k) as u8, (r as f32 * k) as u8, (g as f32 * k) as u8, alpha)
+                    }
+                    MarkKind::Open if sf => Color32::from_rgba_unmultiplied(mix(r), mix(g), mix(b), open_alpha),
+                    MarkKind::OpenBack if sf => Color32::from_rgba_unmultiplied(mix(b), mix(r), mix(g), open_alpha),
+                    _ => *px,
+                };
+            }
+        }
+        let img = ColorImage { size: [w, h], pixels: pix };
+        pane.overlay_tex = Some(ctx.load_texture(format!("overlay{i}"), img, TextureOptions::NEAREST));
+        pane.overlay_dirty = false;
+    }
+
+    // ---- UI ----
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Shortest paths");
+            ui.selectable_value(&mut self.mode, Mode::Grid, "Terrain grid");
+            ui.selectable_value(&mut self.mode, Mode::Roads, "Road networks");
+        });
+        ui.separator();
+        if self.mode == Mode::Roads {
+            let r = self.roads.get_or_insert_with(roads::RoadView::new);
+            r.side(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let playing = self.scn.as_ref().map_or(self.running, |s| s.running);
+            let label = if playing { "Pause" } else { "Play" };
+            if ui.button(label).clicked() {
+                self.toggle_play();
+            }
+            if ui.button("Step").clicked() {
+                self.do_step();
+            }
+            if ui.button("Run to end").clicked() {
+                if self.scn.is_some() {
+                    for _ in 0..100_000 {
+                        if self.scn.as_ref().is_some_and(|s| s.arrived()) {
+                            break;
+                        }
+                        self.tick_scenario();
+                    }
+                } else {
+                    self.run_to_end();
+                }
+            }
+            if ui.button("Reset").clicked() {
+                self.do_reset();
+            }
+        });
+        if self.scn.is_none() {
+            ui.horizontal(|ui| {
+                if ui.button("Clean reset").on_hover_text("also forget precomputed data (ALT landmarks, CH): the next run includes the precomputation time").clicked() {
+                    self.clean_reset();
+                }
+                if ui.button("Precompute").on_hover_text("build ALT landmarks / CH for all panes now, so the next run shows queries only").clicked() {
+                    self.precompute();
+                }
+                if let Some(t) = self.precompute_status() {
+                    ui.label(t);
+                }
+            });
+        }
+        ui.add(egui::Slider::new(&mut self.speed, 0.0..=4.0).text("speed (10^x /frame)"));
+        ui.label("Space play/pause, S step, R reset, Ctrl+Z undo, Ctrl+Shift+Z redo");
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).clicked() {
+                self.do_undo();
+            }
+            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).clicked() {
+                self.do_redo();
+            }
+            ui.label(format!("{} / {}", self.undo.len(), self.redo.len()));
+        });
+
+        if self.scn.is_none() {
+            self.work_compared(ui);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (t, n) in [(Tab::Algo, "Algorithms"), (Tab::Edit, "Map & edit"), (Tab::View, "View")] {
+                ui.selectable_value(&mut self.tab, t, n);
+            }
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Algo => {
+                let mut on = self.scn.is_some();
+                if ui.checkbox(&mut on, "D* Lite scenario (robot walks while you edit)").changed() {
+                    self.scn = on.then(|| Scenario::new(&self.grid, self.start, self.goal));
+                    self.overlaid = false;
+                    self.running = false;
+                    self.panes[0].overlay_dirty = true;
+                }
+                if self.scn.is_some() {
+                    self.scenario_panel(ui);
+                } else {
+                    self.panes_panel(ui);
+                }
+            }
+            Tab::Edit => self.edit_panel(ui),
+            Tab::View => self.view_panel(ui),
+        }
+    }
+
+    /// Compact comparison of the active panes; shown above the tabs so it never needs scrolling.
+    fn work_compared(&mut self, ui: &mut egui::Ui) {
+        let best = self.best_route();
+        let active: Vec<usize> = (0..self.panes.len()).filter(|&i| self.panes[i].active).collect();
+        if active.len() < 2 {
+            return;
+        }
+        ui.separator();
+        ui.strong("Work compared");
+        let ex: Vec<u64> = active.iter().map(|&i| self.panes[i].search.as_ref().map_or(0, |s| s.stats().expanded)).collect();
+        let max = ex.iter().copied().max().unwrap_or(0).max(1);
+        for (k, &i) in active.iter().enumerate() {
+            let p = &self.panes[i];
+            let c = p.color;
+            let frac = ex[k] as f32 / max as f32;
+            let ratio = if ex[k] > 0 { format!("{} ({:.1}x fewer)", ex[k], max as f64 / ex[k] as f64) } else { "-".into() };
+            let route = p.route().map_or(String::new(), |r| format!(", route {}", route_text(r, best)));
+            ui.add(egui::ProgressBar::new(frac).fill(Color32::from_rgb(c[0], c[1], c[2])).text(format!("{}: {}{}", p.algo.name(), ratio, route)));
+        }
+    }
+
+    fn scenario_panel(&mut self, ui: &mut egui::Ui) {
+        let pending = self.scn.as_ref().map_or(0, |s| s.pending(&self.grid));
+        let Some(s) = &mut self.scn else { return };
+        ui.add(egui::Slider::new(&mut s.rate, 1.0..=60.0).text("robot steps / s"));
+        ui.label(format!("pending edited cells: {pending} (applied at the next robot step)"));
+        let status = if s.arrived() {
+            "arrived"
+        } else if s.no_path() {
+            "no known path (robot waits)"
+        } else {
+            "walking"
+        };
+        ui.label(format!("status: {status}; walked cost {:.2}; remaining {:.2}", s.walked as f64 / 100_000.0, s.dstar.start_distance().min(INF) as f64 / 100_000.0));
+        ui.separator();
+        ui.strong("Expanded cells: D* Lite vs A* from scratch");
+        let last = s.log.last();
+        egui::Grid::new("scn_stats").striped(true).show(ui, |ui| {
+            ui.label("");
+            ui.strong("initial");
+            ui.strong("last edit");
+            ui.strong("total (edits)");
+            ui.end_row();
+            ui.label("D* Lite");
+            ui.monospace(s.init_dstar.to_string());
+            ui.monospace(last.map_or("-".into(), |b| b.dstar.to_string()));
+            ui.monospace(s.d_total.to_string());
+            ui.end_row();
+            ui.label("A* rerun");
+            ui.monospace(s.init_astar.to_string());
+            ui.monospace(last.map_or("-".into(), |b| b.astar.to_string()));
+            ui.monospace(s.a_total.to_string());
+            ui.end_row();
+        });
+        if s.d_total > 0 {
+            ui.label(format!("D* Lite did {:.1}x less work over {} edit batches", s.a_total as f64 / s.d_total as f64, s.log.len()));
+        }
+        ui.label("Recent batches (cells edited: D* / A*):");
+        for b in s.log.iter().rev().take(8) {
+            ui.monospace(format!("{:>4} cells: {:>6} / {:>6}", b.cells, b.dstar, b.astar));
+        }
+        ui.separator();
+        ui.label("Colours: teal = consistent, yellow = overconsistent, red = underconsistent, white = expanded since the last edit. Red line = current plan, grey line = walked.");
+    }
+
+    fn panes_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("+ add pane").on_hover_text("re-adds a removed pane with its last settings, otherwise a new one (next algorithm in the order Dijkstra, bidirectional, A*, ALT, CH)").clicked() {
+                if let Some(p) = self.panes.iter_mut().find(|p| !p.active) {
+                    p.active = true;
+                    p.hidden = false;
+                    p.stopped = false;
+                    p.reset();
+                } else {
+                    let slot = self.panes.len();
+                    let mut p = Pane::new(default_algo(slot), slot);
+                    p.active = true;
+                    self.panes.push(p);
+                }
+            }
+            let n_shown = self.shown().len();
+            ui.add_enabled(n_shown >= 2, egui::Checkbox::new(&mut self.overlaid, "overlay on one map"));
+        });
+        if self.panes.iter().all(|p| !p.active) {
+            ui.label("No panes. Add one.");
+        }
+
+        let grid = self.grid.clone();
+        let best = self.best_route();
+        let mut reset = false;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if !pane.active {
+                continue;
+            }
+            ui.group(|ui| {
+                let c = pane.color;
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), egui::RichText::new(format!("{} {}", pane_label(i), pane.algo.name())).strong());
+                    if pane.stopped {
+                        ui.weak("(stopped)");
+                    }
+                    if pane.hidden {
+                        ui.weak("(hidden)");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(if pane.stopped { "Resume" } else { "Stop" }).on_hover_text("stop simulating this pane (keeps its result, saves CPU)").clicked() {
+                        pane.stopped = !pane.stopped;
+                    }
+                    if ui.button(if pane.hidden { "Show" } else { "Hide" }).on_hover_text("hide the map and this settings box (it keeps simulating)").clicked() {
+                        pane.hidden = !pane.hidden;
+                    }
+                    if ui.button("Reset").on_hover_text("default algorithm and parameters").clicked() {
+                        pane.algo = default_algo(i);
+                        pane.params = Params::default();
+                        pane.alt = None;
+                        pane.reset();
+                        reset = true;
+                    }
+                    if ui.button("Remove").on_hover_text("settings are remembered if you add it back").clicked() {
+                        pane.active = false;
+                        reset = true;
+                    }
+                });
+                if pane.hidden || !pane.active {
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (a, name) in Algo::ALL {
+                        if ui.selectable_value(&mut pane.algo, a, name).changed() {
+                            reset = true;
+                            pane.reset();
+                        }
+                    }
+                });
+                let mut changed = false;
+                if matches!(pane.algo, Algo::AStar | Algo::Alt) {
+                    changed |= ui.add(egui::Slider::new(&mut pane.params.weight_pct, 100..=500).text("heuristic weight %")).changed();
+                    if pane.params.weight_pct > 100 {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), "weight > 100%: faster but the route may be longer than optimal");
+                    }
+                }
+                if matches!(pane.algo, Algo::AStar | Algo::Alt | Algo::Dijkstra) {
+                    changed |= ui.checkbox(&mut pane.params.prefer_larger_g, "tie-break: larger g first").changed();
+                }
+                if pane.algo == Algo::Alt {
+                    ui.add(egui::Slider::new(&mut pane.params.alt_k, 1..=32).text("landmarks"));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut pane.params.alt_strategy, LandmarkStrategy::Farthest, "farthest");
+                        ui.selectable_value(&mut pane.params.alt_strategy, LandmarkStrategy::Planar, "planar");
+                    });
+                    changed |= ui.checkbox(&mut pane.params.alt_with_octile, "max with octile heuristic").changed();
+                    let k_changed = pane.alt.as_ref().is_some_and(|a| a.k != pane.params.alt_k || a.strategy != pane.params.alt_strategy);
+                    if k_changed {
+                        ui.label("(landmarks rebuilt on next run)");
+                        pane.reset();
+                        reset = true;
+                    }
+                    if let Some(a) = &pane.alt {
+                        ui.label(format!("{} landmarks, {:.1} ms, {:.1} MB", a.alt.landmarks.len(), a.alt.preprocessing_us as f64 / 1000.0, a.alt.memory_bytes() as f64 / 1e6));
+                    }
+                    if pane.alt_stale(&grid) {
+                        ui.colored_label(Color32::from_rgb(230, 60, 60), "landmarks stale: a cost dropped, results may be wrong");
+                    }
+                    if ui.button("Recompute landmarks").clicked() {
+                        pane.rebuild_alt(&grid);
+                        reset = true;
+                    }
+                }
+                if pane.algo == Algo::Ch {
+                    changed |= ui.checkbox(&mut pane.params.ch_stall, "stall-on-demand (query)").changed();
+                    ui.label("Build parameters (need a rebuild):");
+                    ui.add(egui::Slider::new(&mut pane.params.ch.settle_limit, 1..=2000).logarithmic(true).text("witness settle limit"));
+                    ui.add(egui::Slider::new(&mut pane.params.ch.hop_limit, 1..=30).text("witness hop limit"));
+                    ui.add(egui::Slider::new(&mut pane.params.ch.edge_diff_weight, 0.0..=400.0).text("edge difference weight"));
+                    ui.add(egui::Slider::new(&mut pane.params.ch.contracted_neighbors_weight, 0.0..=400.0).text("contracted neighbours weight"));
+                    if let Some(job) = &pane.ch_job {
+                        let done = job.progress.load(Ordering::Relaxed);
+                        ui.add(egui::ProgressBar::new(done as f32 / job.total.max(1) as f32).text(format!("building hierarchy: {done} / {} contracted", job.total)));
+                    } else if ui.button(if pane.ch.is_some() { "Rebuild CH" } else { "Build CH" }).clicked() {
+                        pane.start_ch_job(&grid);
+                        reset = true;
+                    }
+                    if let Some(c) = &pane.ch {
+                        let b = &c.ch.build;
+                        ui.label(format!(
+                            "{} shortcuts; edges {} -> {} upward; built in {:.0} ms; max up-degree {}; {:.1} MB",
+                            b.shortcuts,
+                            b.original_edges,
+                            b.upward_edges,
+                            b.contraction_ms,
+                            b.max_up_degree,
+                            c.ch.memory_bytes() as f64 / 1e6
+                        ));
+                        let p = &pane.params.ch;
+                        let q = &c.params;
+                        if (p.settle_limit, p.hop_limit) != (q.settle_limit, q.hop_limit) || p.edge_diff_weight != q.edge_diff_weight || p.contracted_neighbors_weight != q.contracted_neighbors_weight {
+                            ui.label("(parameters changed since the last build)");
+                        }
+                    }
+                    if pane.ch_stale(&grid) {
+                        ui.colored_label(Color32::from_rgb(230, 60, 60), "CH stale: terrain changed since the build; routes are for the old map. Rebuild.");
+                    }
+                }
+                if changed {
+                    pane.reset();
+                    reset = true;
+                }
+                match &pane.search {
+                    Some(s) => {
+                        let st = s.stats();
+                        egui::Grid::new(format!("stats{i}")).show(ui, |ui| {
+                            let route = if st.path_cost < INF {
+                                route_text(st.path_cost, best)
+                            } else if s.finished() {
+                                "unreachable".into()
+                            } else {
+                                "-".into()
+                            };
+                            for (k, v) in [
+                                ("expanded", st.expanded.to_string()),
+                                ("route length", route),
+                                ("relaxed", st.relaxed.to_string()),
+                                ("pushed", st.pushed.to_string()),
+                                ("max queue", st.max_queue.to_string()),
+                                ("time (us)", st.wall_time_us.to_string()),
+                            ] {
+                                ui.label(k);
+                                ui.monospace(v);
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label("(no search yet)");
+                    }
+                }
+            });
+        }
+        if reset {
+            self.running = false;
+        }
+    }
+
+    fn edit_panel(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label("Tool (left-click/drag; right-drag always erases to grass)");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tool, Tool::Paint, "Paint");
+            ui.selectable_value(&mut self.tool, Tool::SetStart, "Set start");
+            ui.selectable_value(&mut self.tool, Tool::SetGoal, "Set goal");
+        });
+        ui.label("The start/goal markers can also be dragged directly, whatever the tool.");
+        ui.horizontal_wrapped(|ui| {
+            for (name, cost, rgb) in PALETTE {
+                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                let txt = egui::RichText::new(name).background_color(col).color(Color32::WHITE);
+                if ui.selectable_label(self.brush == cost, txt).clicked() {
+                    self.brush = cost;
+                }
+            }
+        });
+        ui.add(egui::Slider::new(&mut self.brush_size, 1..=10).text("brush size"));
+        let mut cc = self.grid.corner_cutting;
+        if ui.checkbox(&mut cc, "allow corner cutting").changed() {
+            let mut g = self.grid.clone();
+            g.corner_cutting = cc;
+            self.replace_map(g, true);
+        }
+        ui.separator();
+        ui.label("Generate a map");
+        egui::ComboBox::from_id_salt("gen_kind")
+            .selected_text(MapKind::ALL.iter().find(|k| k.0 == self.gen_kind).map_or("", |k| k.1))
+            .show_ui(ui, |ui| {
+                for (k, name) in MapKind::ALL {
+                    ui.selectable_value(&mut self.gen_kind, k, name);
+                }
+            });
+        ui.add(egui::Slider::new(&mut self.gen_w, 16..=512).text("width"));
+        ui.add(egui::Slider::new(&mut self.gen_h, 16..=512).text("height"));
+        if self.gen_kind == MapKind::RandomWalls {
+            ui.add(egui::Slider::new(&mut self.gen_walls, 0..=50).text("walls %"));
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.gen_seed).prefix("seed "));
+            if ui.button("Next seed").clicked() {
+                self.gen_seed += 1;
+            }
+        });
+        if ui.button("Generate").clicked() {
+            let mut g = generate(self.gen_kind, self.gen_w, self.gen_h, self.gen_seed, self.gen_walls);
+            g.corner_cutting = self.grid.corner_cutting;
+            self.replace_map(g, false);
+        }
+
+        ui.separator();
+        ui.label("Save / load (plain text, see README)");
+        ui.text_edit_singleline(&mut self.file_path);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                let text = spcore::mapfile::save(&self.grid, self.start, self.goal);
+                self.file_msg = match std::fs::write(&self.file_path, text) {
+                    Ok(()) => format!("saved {}", self.file_path),
+                    Err(e) => format!("save failed: {e}"),
+                };
+            }
+            if ui.button("Load").clicked() {
+                self.file_msg = match std::fs::read_to_string(&self.file_path).map_err(|e| e.to_string()).and_then(|t| spcore::mapfile::load(&t)) {
+                    Ok(m) => {
+                        self.replace_map(m.grid, true);
+                        self.start = m.start;
+                        self.goal = m.goal;
+                        self.restart_scenario();
+                        format!("loaded {}", self.file_path)
+                    }
+                    Err(e) => format!("load failed: {e}"),
+                };
+            }
+        });
+        if !self.file_msg.is_empty() {
+            ui.label(&self.file_msg);
+        }
+    }
+
+    fn view_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label("Overlays");
+        let mut ch = false;
+        ch |= ui.checkbox(&mut self.show_closed, "closed (settled order)").changed();
+        ch |= ui.checkbox(&mut self.show_frontier, "frontier").changed();
+        ui.checkbox(&mut self.show_path, "path");
+        ui.checkbox(&mut self.show_landmarks, "landmarks (ALT)");
+        ch |= ui.checkbox(&mut self.show_rank, "CH rank heat map (dark = contracted first)").changed();
+        ui.checkbox(&mut self.show_shortcuts, "CH shortcuts as lines");
+        ui.add(egui::Slider::new(&mut self.shortcut_cap, 100..=20000).logarithmic(true).text("max shortcuts drawn"));
+        if ch {
+            for p in &mut self.panes {
+                p.overlay_dirty = true;
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Fit view").clicked() {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+            ui.label("scroll = zoom, Ctrl+drag or middle-drag = pan");
+        });
+        ui.label("Blue = forward closed, red = backward closed (bidirectional), orange/purple = frontier");
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let ctx = ui.ctx().clone();
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+        let rect = resp.rect;
+        let active = resp.hovered() || (self.drag != Drag::None && self.drag_pane == idx);
+
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                if let Some(p) = resp.hover_pos() {
+                    let before = (p - self.origin(rect)) / self.cell_size(rect);
+                    self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.2, 60.0);
+                    let after = (p - self.origin(rect)) / self.cell_size(rect);
+                    self.pan += (after - before) * self.cell_size(rect);
+                }
+            }
+        }
+
+        let (down_l, down_r, down_m, pressed, ctrl, latest, delta) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
+                i.pointer.middle_down(),
+                i.pointer.any_pressed(),
+                i.modifiers.command,
+                i.pointer.latest_pos(),
+                i.pointer.delta(),
+            )
+        });
+        let any_down = down_l || down_r || down_m;
+        if active {
+            if let Some(p) = latest {
+                let c = self.cell_at(rect, p);
+                if pressed && resp.hovered() {
+                    let cs = self.cell_size(rect);
+                    let o = self.origin(rect);
+                    let reach = (cs * 0.8).clamp(5.0, 14.0).max(cs * 0.6) + 6.0;
+                    let on = |id: u32, s: &Self| {
+                        let (x, y) = s.grid.xy(id);
+                        let ctr = Pos2::new(o.x + (x as f32 + 0.5) * cs, o.y + (y as f32 + 0.5) * cs);
+                        ctr.distance(p) <= reach
+                    };
+                    self.drag = if down_m || ((down_l || down_r) && ctrl) {
+                        Drag::Pan
+                    } else if down_l && (on(self.start, self) || self.tool == Tool::SetStart) {
+                        Drag::Start
+                    } else if down_l && (on(self.goal, self) || self.tool == Tool::SetGoal) {
+                        Drag::Goal
+                    } else if down_l || down_r {
+                        Drag::Paint
+                    } else {
+                        Drag::None
+                    };
+                    self.drag_pane = idx;
+                    self.last_cell = None;
+                    self.endpoints_before = (self.start, self.goal);
+                    self.stroke.clear();
+                }
+                match self.drag {
+                    Drag::Pan => self.pan += delta,
+                    Drag::Start | Drag::Goal if self.in_grid(c) => {
+                        let id = self.grid.id(c.0 as usize, c.1 as usize);
+                        if self.grid.terrain(id) != WALL && id != self.start && id != self.goal {
+                            if self.drag == Drag::Start {
+                                self.start = id;
+                            } else {
+                                self.goal = id;
+                            }
+                            self.reset_all();
+                            self.restart_scenario();
+                        }
+                    }
+                    Drag::Paint => {
+                        let t = if down_r { GRASS } else { self.brush };
+                        let from = self.last_cell.unwrap_or(c);
+                        let steps = (c.0 - from.0).abs().max((c.1 - from.1).abs()).max(1);
+                        for i in 0..=steps {
+                            self.paint_at((from.0 + (c.0 - from.0) * i / steps, from.1 + (c.1 - from.1) * i / steps), t);
+                        }
+                        self.last_cell = Some(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !any_down && self.drag != Drag::None && self.drag_pane == idx {
+            self.end_stroke();
+            self.drag = Drag::None;
+        }
+
+        if self.terrain_dirty || self.terrain_tex.is_none() {
+            self.rebuild_terrain(&ctx);
+        }
+        // panes drawn on this canvas: just this one, or all visible ones when overlaid
+        let mut drawn: Vec<usize> = if self.scn.is_some() {
+            vec![0]
+        } else if self.overlaid {
+            self.shown()
+        } else if self.panes[idx].active && !self.panes[idx].hidden {
+            vec![idx]
+        } else {
+            vec![]
+        };
+        let best = self.best_route();
+        for &i in &drawn {
+            if self.panes[i].overlay_dirty || self.panes[i].overlay_tex.is_none() {
+                self.rebuild_overlay(&ctx, i);
+            }
+        }
+        // biggest search space first, so the cheapest algorithm is drawn on top
+        let expanded = |i: usize| self.panes[i].search.as_ref().map_or(0, |s| s.stats().expanded);
+        drawn.sort_by_key(|&i| std::cmp::Reverse(expanded(i)));
+
+        let cs = self.cell_size(rect);
+        let o = self.origin(rect);
+        let grid_rect = Rect::from_min_size(o, Vec2::new(cs * self.grid.w as f32, cs * self.grid.h as f32));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        painter.rect_filled(rect, 0.0, Color32::from_gray(20));
+        let painter = painter.with_clip_rect(rect);
+        painter.image(self.terrain_tex.as_ref().unwrap().id(), grid_rect, uv, Color32::WHITE);
+        for &i in &drawn {
+            painter.image(self.panes[i].overlay_tex.as_ref().unwrap().id(), grid_rect, uv, Color32::WHITE);
+        }
+
+        let center = |id: u32| {
+            let (x, y) = self.grid.xy(id);
+            Pos2::new(o.x + (x as f32 + 0.5) * cs, o.y + (y as f32 + 0.5) * cs)
+        };
+        // title: algorithm names in their pane colours
+        let mut ty = 6.0;
+        for &i in &drawn {
+            let pane = &self.panes[i];
+            let c = pane.color;
+            let line = match &pane.search {
+                None if pane.ch_job.is_some() => {
+                    let j = pane.ch_job.as_ref().unwrap();
+                    format!("{}: building hierarchy {}%", pane.algo.name(), j.progress.load(Ordering::Relaxed) * 100 / j.total.max(1))
+                }
+                Some(s) => {
+                    let route = match pane.route() {
+                        Some(r) => route_text(r, best),
+                        None => "-".into(),
+                    };
+                    format!("{}: {} expanded, route {}{}", pane.algo.name(), s.stats().expanded, route, if pane.stopped { " [stopped]" } else { "" })
+                }
+                None => pane.algo.name().to_string(),
+            };
+            let galley = painter.text(rect.left_top() + Vec2::new(8.0, ty), egui::Align2::LEFT_TOP, line, egui::FontId::proportional(16.0), Color32::from_rgb(c[0].max(120), c[1].max(120), c[2].max(120)));
+            ty += galley.height() + 2.0;
+        }
+        for (rank, &i) in drawn.iter().enumerate().filter(|_| self.scn.is_none()) {
+            let pane = &self.panes[i];
+            let c = pane.color;
+            if self.show_path {
+                if let Some(s) = &pane.search {
+                    let path = s.path();
+                    if path.len() > 1 {
+                        let pts: Vec<Pos2> = path.iter().map(|&v| center(v)).collect();
+                        let w = (cs * 0.5).clamp(2.0, 6.0);
+                        if drawn.len() > 1 {
+                            // identical paths stay visible: dark outline, then a narrower coloured line per pane
+                            let shrink = 1.0 - 0.18 * rank as f32;
+                            painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(w * shrink + 2.0, Color32::BLACK)));
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(w * shrink, Color32::from_rgb(c[0], c[1], c[2]))));
+                        } else {
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(w, Color32::from_rgb(230, 30, 60))));
+                        }
+                    }
+                }
+            }
+            if self.show_shortcuts && pane.algo == Algo::Ch {
+                if let Some(c) = &pane.ch {
+                    let list: Vec<&(u32, u32, u32)> = c.ch.shortcuts.iter().filter(|e| e.0 < e.1).collect();
+                    let stride = (list.len() / self.shortcut_cap.max(1)).max(1);
+                    let stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70));
+                    for &&(u, w, _) in list.iter().step_by(stride) {
+                        painter.line_segment([center(u), center(w)], stroke);
+                    }
+                }
+            }
+            if self.show_landmarks && pane.algo == Algo::Alt {
+                if let Some(a) = &pane.alt {
+                    for &l in &a.alt.landmarks {
+                        painter.circle_filled(center(l), (cs * 0.7).clamp(4.0, 10.0), Color32::YELLOW);
+                        painter.circle_stroke(center(l), (cs * 0.7).clamp(4.0, 10.0), egui::Stroke::new(1.5, Color32::BLACK));
+                    }
+                }
+            }
+        }
+        if let Some(scn) = &self.scn {
+            painter.text(rect.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, "D* Lite scenario", egui::FontId::proportional(16.0), Color32::WHITE);
+            if scn.trail.len() > 1 {
+                let pts: Vec<Pos2> = scn.trail.iter().map(|&v| center(v)).collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new((cs * 0.35).clamp(1.5, 4.0), Color32::from_gray(200))));
+            }
+            if self.show_path {
+                let plan = scn.dstar.plan(self.grid.w * self.grid.h);
+                if plan.len() > 1 {
+                    let pts: Vec<Pos2> = plan.iter().map(|&v| center(v)).collect();
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new((cs * 0.5).clamp(2.0, 6.0), Color32::from_rgb(230, 30, 60))));
+                }
+            }
+            let rr = (cs * 0.7).clamp(5.0, 12.0);
+            painter.circle_filled(center(scn.robot), rr, Color32::WHITE);
+            painter.circle_stroke(center(scn.robot), rr, egui::Stroke::new(2.5, Color32::BLACK));
+        }
+        let r = (cs * 0.8).clamp(5.0, 14.0);
+        painter.circle_filled(center(self.start), r, Color32::from_rgb(30, 200, 60));
+        painter.circle_stroke(center(self.start), r, egui::Stroke::new(2.0, Color32::BLACK));
+        painter.circle_filled(center(self.goal), r, Color32::from_rgb(230, 40, 40));
+        painter.circle_stroke(center(self.goal), r, egui::Stroke::new(2.0, Color32::BLACK));
+    }
+}
+
+/// Scripted start for screenshots and smoke tests (not part of the normal UI):
+/// `VIZ_MODE=roads|grid`, `VIZ_DEMO=1` (set up a comparison), `VIZ_SCREENSHOT=file.png` (save and exit),
+/// `VIZ_SHOT_AFTER=seconds` (default 6).
+struct DebugHook {
+    shot: Option<String>,
+    after: f64,
+    demo: Option<String>,
+    mode_roads: bool,
+    started: std::time::Instant,
+    demo_done: bool,
+    requested: bool,
+}
+
+impl DebugHook {
+    fn from_env() -> Self {
+        DebugHook {
+            shot: std::env::var("VIZ_SCREENSHOT").ok(),
+            after: std::env::var("VIZ_SHOT_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0),
+            demo: std::env::var("VIZ_DEMO").ok(),
+            mode_roads: std::env::var("VIZ_MODE").is_ok_and(|m| m == "roads"),
+            started: std::time::Instant::now(),
+            demo_done: false,
+            requested: false,
+        }
+    }
+}
+
+impl App {
+    fn debug_hook(&mut self, ctx: &egui::Context) {
+        if self.dbg.mode_roads && self.mode != Mode::Roads {
+            self.mode = Mode::Roads;
+        }
+        if self.dbg.demo.is_some() && !self.dbg.demo_done && self.dbg.started.elapsed().as_secs_f64() > 1.0 {
+            self.dbg.demo_done = true;
+            if self.mode == Mode::Roads {
+                if let Some(r) = &mut self.roads {
+                    r.demo(self.dbg.demo.as_deref().unwrap_or("routes"));
+                }
+            } else {
+                while self.panes.len() < 5 {
+                    let slot = self.panes.len();
+                    let mut p = Pane::new(default_algo(slot), slot);
+                    p.active = true;
+                    self.panes.push(p);
+                }
+                self.overlaid = true;
+                self.precompute();
+                self.run_after_precompute = true;
+            }
+        }
+        if self.run_after_precompute && self.panes.iter().all(|p| p.ch_job.is_none()) {
+            self.run_after_precompute = false;
+            self.run_to_end();
+        }
+        if let Some(path) = self.dbg.shot.clone() {
+            if !self.dbg.requested && self.dbg.started.elapsed().as_secs_f64() > self.dbg.after {
+                self.dbg.requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            let shots: Vec<_> = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }).collect());
+            if let Some(img) = shots.first() {
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let _ = image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
+                std::process::exit(0);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.debug_hook(ctx);
+        let (redo, undo, space, step, reset) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y),
+                i.consume_key(Modifiers::COMMAND, Key::Z),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::S) && !i.modifiers.command,
+                i.key_pressed(Key::R) && !i.modifiers.command,
+            )
+        });
+        if redo {
+            self.do_redo();
+        } else if undo {
+            self.do_undo();
+        }
+        if space {
+            self.toggle_play();
+        }
+        if step {
+            self.do_step();
+        }
+        if reset {
+            self.do_reset();
+        }
+        if let Some(sc) = &mut self.scn {
+            if sc.running {
+                sc.accum += ctx.input(|i| i.stable_dt) * sc.rate;
+                let n = sc.accum as usize;
+                sc.accum -= n as f32;
+                for _ in 0..n {
+                    self.tick_scenario();
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.running {
+            self.advance(10f32.powf(self.speed) as usize);
+            ctx.request_repaint();
+        }
+        if self.mode == Mode::Roads {
+            if let Some(r) = &mut self.roads {
+                r.tick(ctx);
+            }
+            egui::SidePanel::left("side").min_width(340.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+            });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                if let Some(r) = &mut self.roads {
+                    r.canvas(ui);
+                }
+            });
+            return;
+        }
+        let mut building = false;
+        for p in &mut self.panes {
+            if p.poll_ch_job() {
+                ctx.request_repaint();
+            }
+            building |= p.ch_job.is_some();
+        }
+        if building {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        egui::SidePanel::left("side").min_width(300.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let shown = self.shown();
+            let slots: Vec<usize> = if self.scn.is_some() {
+                vec![0]
+            } else if self.overlaid {
+                vec![shown.first().copied().unwrap_or(0)]
+            } else if shown.is_empty() {
+                vec![0]
+            } else {
+                shown
+            };
+            let n = slots.len();
+            let full = ui.available_rect_before_wrap();
+            // choose the column count that gives the largest cells for this window and map shape
+            let (gw, gh) = (self.grid.w as f32, self.grid.h as f32);
+            let cell_for = |cols: usize| {
+                let rows = n.div_ceil(cols);
+                (full.width() / cols as f32 / gw).min(full.height() / rows as f32 / gh)
+            };
+            let cols = (1..=n).max_by(|&a, &b| cell_for(a).partial_cmp(&cell_for(b)).unwrap()).unwrap_or(1);
+            let rows = n.div_ceil(cols);
+            let (tw, th) = (full.width() / cols as f32, full.height() / rows as f32);
+            for (k, &i) in slots.iter().enumerate() {
+                let (cx, cy) = (k % cols, k / cols);
+                let r = Rect::from_min_size(full.min + Vec2::new(cx as f32 * tw, cy as f32 * th), Vec2::new(tw, th)).shrink(1.0);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                self.canvas(&mut child, i);
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]).with_title("Shortest paths"),
+        ..Default::default()
+    };
+    eframe::run_native("Shortest paths", opts, Box::new(|_| Ok(Box::new(App::new()))))
+}

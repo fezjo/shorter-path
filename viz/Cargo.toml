@@ -1,0 +1,9 @@
+[package]
+name = "viz"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+spcore = { path = "../core" }
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
