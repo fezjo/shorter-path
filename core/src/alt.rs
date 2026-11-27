@@ -104,6 +104,15 @@ impl Alt {
         }
     }
 
+    /// Raw tables for persistence: (`from`, `to`), `to` is `None` on symmetric graphs.
+    pub fn tables(&self) -> (&[Vec<Cost>], Option<&[Vec<Cost>]>) {
+        (&self.from, self.to.as_deref())
+    }
+
+    pub fn from_parts(landmarks: Vec<u32>, from: Vec<Vec<Cost>>, to: Option<Vec<Vec<Cost>>>, preprocessing_us: u64, strategy: LandmarkStrategy) -> Self {
+        Alt { landmarks, from, to, preprocessing_us, strategy }
+    }
+
     fn d_to(&self, i: usize, v: usize) -> Cost {
         match &self.to {
             Some(t) => t[i][v],

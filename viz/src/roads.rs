@@ -5,6 +5,7 @@ use spcore::alt::{Alt, LandmarkStrategy};
 use spcore::astar::{sssp, AStar};
 use spcore::bidir::BiDijkstra;
 use spcore::ch::{ch_query, Ch, ChParams, ChSearch};
+use spcore::persist::{load_alt, load_ch, save_alt, save_ch};
 use spcore::phast::{table_buckets, Phast, PhastStats, RphastScratch};
 use spcore::graph::{Cost, CsrOutOrIn, Graph, INF};
 use spcore::rng::Rng;
@@ -167,6 +168,14 @@ pub struct RoadView {
     table: Option<TableResult>,
     pending_table: bool,
     scaling: crate::scaling::ScalingPanel,
+    /// "Clean reset" pressed: the next ALT / CH build ignores the disk cache (it still saves)
+    fresh_alt: bool,
+    fresh_ch: bool,
+}
+
+/// " (cache N ms)" when a structure came from the disk cache much faster than it was built.
+pub(crate) fn cache_tag(build_ms: f64, ready_ms: f64) -> String {
+    if ready_ms * 3.0 < build_ms { format!(" (cache {ready_ms:.0} ms)") } else { String::new() }
 }
 
 pub(crate) fn fmt_time(tenths: Cost) -> String {
@@ -228,6 +237,8 @@ impl RoadView {
             table: None,
             pending_table: false,
             scaling: crate::scaling::ScalingPanel::new(),
+            fresh_alt: false,
+            fresh_ch: false,
         };
         if !v.cities.is_empty() {
             v.load_selected();
@@ -358,9 +369,15 @@ impl RoadView {
             return;
         }
         let rg = l.rg.clone();
+        let fresh = std::mem::take(&mut self.fresh_alt);
         let handle = std::thread::spawn(move || {
             let t = Instant::now();
-            let a = Alt::build(&rg.graph, 16, LandmarkStrategy::Farthest, false);
+            let cached = if fresh { None } else { load_alt(&rg.name, &rg.graph, 16) };
+            let a = cached.unwrap_or_else(|| {
+                let a = Alt::build(&rg.graph, 16, LandmarkStrategy::Farthest, false);
+                let _ = save_alt(&rg.name, &rg.graph, &a);
+                a
+            });
             (a, t.elapsed().as_secs_f64() * 1000.0)
         });
         self.alt_job = Some(Job { handle, progress: Arc::new(AtomicUsize::new(0)), total: 1 });
@@ -375,9 +392,15 @@ impl RoadView {
         let progress = Arc::new(AtomicUsize::new(0));
         let pr = progress.clone();
         let total = rg.graph.num_vertices();
+        let fresh = std::mem::take(&mut self.fresh_ch);
         let handle = std::thread::spawn(move || {
             let t = Instant::now();
-            let c = Ch::build_with_progress(&rg.graph, ChParams::default(), |d, _| pr.store(d, Ordering::Relaxed));
+            let cached = if fresh { None } else { load_ch(&rg.name, &rg.graph, &ChParams::default()) };
+            let c = cached.unwrap_or_else(|| {
+                let c = Ch::build_with_progress(&rg.graph, ChParams::default(), |d, _| pr.store(d, Ordering::Relaxed));
+                let _ = save_ch(&rg.name, &rg.graph, &c);
+                c
+            });
             (c, t.elapsed().as_secs_f64() * 1000.0)
         });
         self.ch_job = Some(Job { handle, progress, total });
@@ -894,9 +917,11 @@ impl RoadView {
             if ui.add_enabled(!self.runs.is_empty(), egui::Button::new("Finish")).clicked() {
                 self.run_to_end();
             }
-            if ui.button("Clean reset").on_hover_text("forget ALT and CH preprocessing; the next run includes it").clicked() {
+            if ui.button("Clean reset").on_hover_text("forget ALT and CH preprocessing (and ignore the disk cache); the next run includes building it").clicked() {
                 self.alt = None;
                 self.ch = None;
+                self.fresh_alt = true;
+                self.fresh_ch = true;
                 self.phast = None;
                 self.alt_job = None;
                 self.ch_job = None;
@@ -952,8 +977,8 @@ impl RoadView {
                     };
                     ui.monospace(route);
                     let pre = match r.algo {
-                        3 => self.alt.as_ref().map_or("-".into(), |a| format!("{:.0} ms, {:.0} MB", a.ms, a.mb)),
-                        4 => self.ch.as_ref().map_or("-".into(), |c| format!("{:.0} ms, {:.0} MB", c.ms, c.mb)),
+                        3 => self.alt.as_ref().map_or("-".into(), |a| format!("{:.0} ms, {:.0} MB{}", a.data.preprocessing_us as f64 / 1000.0, a.mb, cache_tag(a.data.preprocessing_us as f64 / 1000.0, a.ms))),
+                        4 => self.ch.as_ref().map_or("-".into(), |c| format!("{:.0} ms, {:.0} MB{}", c.data.build.contraction_ms, c.mb, cache_tag(c.data.build.contraction_ms, c.ms))),
                         _ => "-".into(),
                     };
                     ui.monospace(pre);

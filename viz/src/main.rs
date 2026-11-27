@@ -734,7 +734,7 @@ impl App {
     }
 
     // ---- UI ----
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
+    fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Shorter paths");
             ui.selectable_value(&mut self.mode, Mode::Grid, "Terrain grid");
@@ -742,6 +742,9 @@ impl App {
             ui.selectable_value(&mut self.mode, Mode::Traffic, "City traffic");
         });
         ui.separator();
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
         if self.mode == Mode::Traffic {
             let r = self.traffic.get_or_insert_with(traffic::TrafficView::new);
             r.side(ui);
@@ -1518,6 +1521,7 @@ impl eframe::App for App {
         if self.mode == Mode::Traffic {
             self.traffic.get_or_insert_with(traffic::TrafficView::new).tick(ctx);
             egui::SidePanel::left("side").default_width(440.0).width_range(380.0..=560.0).show(ctx, |ui| {
+                self.header(ui);
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
@@ -1532,6 +1536,7 @@ impl eframe::App for App {
                 r.tick(ctx);
             }
             egui::SidePanel::left("side").min_width(340.0).show(ctx, |ui| {
+                self.header(ui);
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
@@ -1552,6 +1557,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         egui::SidePanel::left("side").min_width(300.0).show(ctx, |ui| {
+            self.header(ui);
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {

@@ -8,6 +8,7 @@ pub mod dstar;
 pub mod gen;
 pub mod graph;
 pub mod mapfile;
+pub mod persist;
 pub mod phast;
 pub mod grid;
 pub mod rng;

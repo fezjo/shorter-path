@@ -39,7 +39,7 @@ pub struct DStarLite<G: Graph> {
     pub rhs: Vec<Cost>,
     key: Vec<Option<Key>>,
     heap: BinaryHeap<Reverse<(Cost, Cost, u32)>>,
-    h: Box<dyn Fn(u32, u32) -> Cost>,
+    h: Box<dyn Fn(u32, u32) -> Cost + Send>,
     /// cumulative counters; `expanded` counts vertex expansions in ComputeShortestPath
     pub stats: Stats,
     /// stale-key re-insertions (not counted as expansions)
@@ -55,7 +55,7 @@ pub struct DStarLite<G: Graph> {
 impl<G: Graph> DStarLite<G> {
     /// `h(a, b)`: admissible, consistent estimate of the distance from `a` to `b`
     /// (and `h(a,c) <= h(a,b) + h(b,c)`).
-    pub fn new(graph: G, start: u32, goal: u32, h: impl Fn(u32, u32) -> Cost + 'static) -> Self {
+    pub fn new(graph: G, start: u32, goal: u32, h: impl Fn(u32, u32) -> Cost + Send + 'static) -> Self {
         let n = graph.num_vertices();
         let mut d = DStarLite {
             graph,
