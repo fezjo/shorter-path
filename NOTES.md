@@ -103,13 +103,13 @@
 - Imported with permission: Hungary, Austria and Czechia extracts -> Budapest (34,915 vertices / 90,664 edges), Vienna, Prague (30,502 / 71,602). Run the Scaling tab again to include them.
 
 ### Not started
-Road demos still missing: hub labels. Also not done: disk cache for ALT/CH preprocessing, town list for picking points, PHAST/RPHAST heat map on the grid (Tier B visual). Tier B: ARA*, Adaptive A*, hub labels, HPA* (customizable CH and Ramalingam-Reps exist in core, used by demo 3 only) and Tier C, LPA*, fog of war.
+Road demos still missing: hub labels on the road networks (the core code is directed and tested on `road.rs`, only the grid pane exists). Also not done: town list for picking points, LPA*, fog of war, grid UI for Customizable CH and Ramalingam-Reps (they exist in core, used by demo 3 only). Tier B/C on the grid are done, see the next section.
 
 ## Tier B / Tier C (branch `tier-bc`, grid UI)
 
 All numbers below were measured with `cargo run --release --bin bench tierbc` (96x64 maps, 4 seeds x 25 random reachable queries with Manhattan distance >= 40, counters are averages of `expanded`; exact algorithms are asserted equal to Dijkstra inside the bench) unless a test or screenshot demo is named. Every algorithm is a `Search` (shared counters) and a pane `Algo` in the viz with its parameters in the pane box. `Search` gained two default methods, `info()` (extra text lines for the pane box) and `field()` (a per-cell scalar for the heat map; View tab "heat map"). Debug demos for screenshots: `VIZ_DEMO=ara|adaptive|phast|hub|hpa|jps|es`.
 
-Environment notes: `HEAD` (85417ae) declares `pub mod rr;` but `core/src/rr.rs` is only an untracked file in the main checkout, so this worktree carries an empty untracked placeholder `core/src/rr.rs` (never committed; delete it before merging). `cargo clippy --all-targets` reports three pre-existing warnings outside the files this branch owns (`core/src/cch.rs:274`, `core/src/graph.rs:182`, `core/src/traffic.rs:71`); the new code is clippy clean.
+Environment notes: `cargo clippy --all-targets` reports three older warnings in files outside the Tier B/C work (`core/src/cch.rs:274`, `core/src/graph.rs:182`, `core/src/traffic.rs:71`); the Tier B/C code is clippy clean. The GUI was verified with headless screenshots of the demo setups only (`VIZ_DEMO=...`), not by a manual click-through; the Inspect-label tool, painting in uniform mode and the pane parameter sliders deserve a manual pass. The branch `tier-bc` and its worktree `../shorter-path-tierbc` are merged and can be deleted (`git worktree remove ../shorter-path-tierbc; git branch -d tier-bc`).
 
 ### 1. ARA* (`core/src/ara.rs`, tests `core/tests/ara.rs`)
 - Figure 3 of the paper, with the ImprovePath stop rule `f(goal) <= min f in OPEN` (the goal itself is never expanded; the paper says the same), CLOSED cleared per iteration, INCONS, and `eps' = min(eps, g(goal) / min over OPEN u INCONS of g+h)` (clamped at 1). The loop stops as soon as `eps'` reaches 1, as in the paper's `while eps' > 1`, so a schedule can end early. `eps` is in percent (inflated h is floored to an integer, so the effective inflation is at most `eps`). Schedule slider: start at 5.0 / 4.0 / 3.0 (default) / 2.0 / ...; the schedule is the ladder 5, 4, 3, 2, 1.5, 1.25, 1.1, 1 from there down (default 3 > 2 > 1.5 > 1.25 > 1.1 > 1).
@@ -147,3 +147,10 @@ Environment notes: `HEAD` (85417ae) declares `pub mod rr;` but `core/src/rr.rs` 
 
 ### Not done
 LPA* (Figure 2), fog of war, ES insertions (not part of the algorithm), HPA* multi-level and path smoothing, a GUI for Customizable CH and Ramalingam-Reps (the other session owns them; the grid UI is the later merge step). ARA* uses the octile heuristic only (no ALT variant).
+
+### Next steps for a new agent
+1. Manual GUI pass over the new panes (see environment notes above).
+2. Optional: LPA* (Figure 2) on the D* Lite machinery; fog of war for the scenario.
+3. Grid panes for Customizable CH and Ramalingam-Reps (core modules `cch.rs`, `rr.rs` exist).
+4. Hub labels pane for the road networks (`hublabel.rs` takes any `Graph`; use `order_by_ch`).
+5. Fix the three old clippy warnings listed above.
