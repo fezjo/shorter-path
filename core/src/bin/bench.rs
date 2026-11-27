@@ -153,7 +153,7 @@ fn tierbc(args: &[String]) {
                 if mid != s && mid != t {
                     let (x, y) = grid.xy(mid);
                     for dy in 0..3usize {
-                        g2.set(x, (y + dy).min(h - 1).max(0), WALL);
+                        g2.set(x, (y + dy).min(h - 1), WALL);
                     }
                 }
                 let a2 = astar(&g2, s, t, g2.heuristic_to(t));
