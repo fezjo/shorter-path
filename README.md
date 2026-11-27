@@ -29,10 +29,9 @@ side cells passable unless "allow corner cutting" is on. Palette and costs are i
 | D* Lite | the optimized Figure 4 version, in scenario mode (robot + live edits + A* rerun comparison) |
 | Contraction Hierarchies | built on a background thread; stall-on-demand; rank heat map; shortcuts; stale badge |
 | PHAST, RPHAST, CH buckets | road-network mode only (isochrones, distance tables) |
-| Customizable CH, Ramalingam-Reps | city-traffic mode only (`core/src/cch.rs`, `rr.rs`) |
+| Customizable CH, Ramalingam-Reps | grid panes (below) and the city-traffic mode (`core/src/cch.rs`, `rr.rs`) |
 
-Not implemented: LPA*, fog of war, grid panes for Customizable CH and
-Ramalingam-Reps. Tier B/C on the grid exist, see "Tier B / C panes" at the end (see "Road networks" and "City traffic" below for the road demos).
+Not implemented: LPA*, fog of war. Tier B/C on the grid exist, see "Tier B / C panes" at the end (see "Road networks" and "City traffic" below for the road demos).
 See `NOTES.md` for status, decisions and deviations.
 
 ## Using the GUI
@@ -171,6 +170,8 @@ New pane algorithms (see `NOTES.md`, "Tier B / Tier C", for details and measured
 | PHAST / RPHAST | distance field of the whole map from the start, or only a target set (clustered around the goal or random); needs the CH build |
 | Hub labels | maps up to 96 x 64; "Inspect label" tool in Map & edit shows a cell's hubs with distances; the query is an animated merge |
 | HPA* | cluster borders, transition nodes and inter-edges in the View tab; the route is longer than the exact one (quality ratio shown); edits recompute only the affected clusters |
+| Customizable CH | nested-dissection order built once per map size; paint anything and only the customization re-runs (ms shown, "Time a CH rebuild" for the comparison); rank heat map in the View tab; maps up to 200 x 200 |
+| Ramalingam-Reps | distance field of the start repaired after each edit; the pane reports expansions, `||delta||` and what a full Dijkstra would settle; heat map = the field; maps up to 200 x 200 |
 | JPS, Even-Shiloach | only on uniform terrain: tick "uniform terrain" in Map & edit first; Even-Shiloach shows the level cascade after you paint a wall |
 
 `cargo run --release --bin bench tierbc` prints the Tier B/C comparison table (about 45 s).

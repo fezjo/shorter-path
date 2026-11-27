@@ -112,8 +112,13 @@
 - **Road-mode city loading** runs on a worker thread (selector change). City traffic mode still loads synchronously.
 - `bench_scaling [queries]` reruns the Scaling tab's cache headless.
 
+### Grid panes for Customizable CH and Ramalingam-Reps
+- **Customizable CH pane** (`Algo::Cch`; `CchSearch` and `Cch::for_grid_size` in `core/src/cch.rs`, test `core/tests/cch_grid.rs`). The structure is built on the *open* grid (all 8 neighbours, corner cutting on), because a wall removal or a corner-cutting toggle can add an edge the current terrain does not have; then `customize(grid)` after every edit. The query runs up front with a trace (`Cch::query_traced`) and is replayed one settled vertex per step (forward = closed colour, backward = second colour, stalled ones counted). The pane shows structure time, edges, lower triangles, memory, the customization time of the last edit and a "Time a CH rebuild" button (synchronous, blocks the window briefly). Rank heat map shared with the CH pane. Limit 200 x 200 cells (structure is built on the UI thread). Demo map 96x64: structure 200 ms, 171k edges, 4.0M triangles, 69 MB, customization about 30 ms (a CH build is about 300 ms there, so roughly 10x).
+- **Ramalingam-Reps pane** (`Algo::Rr`; `core/src/rr_grid.rs`, test `core/tests/rr_grid.rs`). `GridRr` keeps a `DynSssp<Grid>` for the start across edits (a moved start or new map size rebuilds), diffs the edited neighbourhoods with `diff_edges`, repairs, and records the expansion order (`DynSssp::order`), which `RrReplay` plays back as a `Search` (expanded cells whose distance changed in the second colour). The heat map is the distance field. Counters: expansions, `||delta||`, cells changed, relaxed/pushed of the repair, and the cells a Dijkstra from scratch would settle. Demo (noise map, a 1x12 wall in the middle): 62 expansions, 37 cells changed, against 5,814 for a rerun. Test: field equals Dijkstra after random batches (both corner-cutting settings, toggled mid-way), each repair at most 2n expansions, a far single wall repairs with under a quarter of the scratch work.
+- Demo screenshots: `VIZ_DEMO=cch` (CH and CCH panes) and `VIZ_DEMO=rr`.
+
 ### Not started
-Still missing: LPA* (Figure 2), fog of war, grid panes for Customizable CH and Ramalingam-Reps (they exist in core and are used by demo 3 only), CH partial update on a changed city, HPA* multi-level and path smoothing, loading in City traffic mode off the UI thread. Tier B/C on the grid are done, see the next section.
+Still missing: LPA* (Figure 2), fog of war, CH partial update on a changed city, HPA* multi-level and path smoothing, loading in City traffic mode off the UI thread. Tier B/C on the grid are done, see the next section.
 
 ## Tier B / Tier C (branch `tier-bc`, grid UI)
 
@@ -161,7 +166,6 @@ LPA* (Figure 2), fog of war, ES insertions (not part of the algorithm), HPA* mul
 ### Next steps for a new agent
 1. Manual GUI pass over the new panes (see environment notes above).
 2. Optional: LPA* (Figure 2) on the D* Lite machinery; fog of war for the scenario.
-3. Grid panes for Customizable CH and Ramalingam-Reps (core modules `cch.rs`, `rr.rs` exist).
 5. (done) `cargo clippy --all-targets` is clean.
 6. (done for counts) `cargo run --release -p spcore --bin bench_scaling [queries]` reran all six graphs (300 queries) and refreshed the Scaling cache. Expanded Dijkstra / CH: Bratislava 3689/73, Vienna 10305/124, Berlin 14629/162, Prague 15538/129, Budapest 17670/142, Slovakia 75706/117. The machine was under load (load average ~9), so quote times only after a rerun on a quiet machine.
 6b. (done) Roads mode has a "Town..." picker (`TOWNS` in `viz/src/roads.rs`: Slovak towns plus a few centres; only towns inside the loaded graph are listed). Not checked in the GUI.

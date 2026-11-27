@@ -32,6 +32,8 @@ pub struct DynSssp<G: Graph> {
     pub last_delta: usize,
     /// expansions of the last repair
     pub last_expanded: u64,
+    /// vertices expanded by the last repair (or the initial build), in order, repeats included
+    pub order: Vec<u32>,
 }
 
 impl<G: Graph> DynSssp<G> {
@@ -51,6 +53,7 @@ impl<G: Graph> DynSssp<G> {
             last_changed: 0,
             last_delta: 0,
             last_expanded: 0,
+            order: Vec::new(),
         };
         d.rhs[source as usize] = 0;
         d.key[source as usize] = Some(0);
@@ -112,6 +115,7 @@ impl<G: Graph> DynSssp<G> {
         while let Some((_, u)) = self.pop() {
             let ui = u as usize;
             self.stats.expanded += 1;
+            self.order.push(u);
             self.key[ui] = None;
             self.touch(u);
             let succs: Vec<_> = self.graph.out_edges(u).collect();
@@ -149,6 +153,7 @@ impl<G: Graph> DynSssp<G> {
     pub fn update_edges(&mut self, changes: &[EdgeChange]) {
         self.batch += 1;
         self.touched.clear();
+        self.order.clear();
         for ch in changes {
             if ch.old == ch.new {
                 continue;

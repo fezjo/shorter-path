@@ -202,6 +202,15 @@ impl Cch {
         Self::assemble(graph, order, up_first, up_to, order_ms, t1)
     }
 
+    /// Structure for any terrain of a `w x h` grid: built on the open grid with corner cutting, so
+    /// it contains every edge that any wall or terrain pattern can leave. Call `customize` with the
+    /// real grid afterwards (and after every terrain edit).
+    pub fn for_grid_size(w: usize, h: usize) -> Cch {
+        let mut open = crate::grid::Grid::new(w, h, 100);
+        open.corner_cutting = true;
+        Cch::build_structure(&open)
+    }
+
     /// The metric-independent parts, for caching: (order, up_first, up_to).
     pub fn structure_parts(&self) -> (&[u32], &[u32], &[u32]) {
         (&self.order, &self.up_first, &self.up_to)
@@ -367,6 +376,11 @@ impl Cch {
     /// for the forward search, `c(v, w) + d(w) < d` for the backward one). Counted in `stats.relaxed`
     /// only for arcs actually relaxed, in `expanded` for every settled vertex.
     pub fn query_opt(&self, s: u32, t: u32, stall: bool) -> PathResult {
+        self.query_traced(s, t, stall, None)
+    }
+
+    /// Like `query_opt`, optionally recording every settled vertex as (vertex, forward, stalled).
+    pub fn query_traced(&self, s: u32, t: u32, stall: bool, mut trace: Option<&mut Vec<(u32, bool, bool)>>) -> PathResult {
         let n = self.n;
         let mut df = vec![INF; n];
         let mut db = vec![INF; n];
@@ -426,8 +440,14 @@ impl Cch {
                 // the arc v -> w stored here has fwd cost c(v, w) and bwd cost c(w, v)
                 let back = if forward { &self.bwd } else { &self.fwd };
                 if (a..b).any(|i| back[i] < INF && dist[self.up_to[i] as usize].saturating_add(back[i]) < d) {
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.push((v, forward, true));
+                    }
                     continue;
                 }
+            }
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.push((v, forward, false));
             }
             for i in a..b {
                 let c = if forward { self.fwd[i] } else { self.bwd[i] };
@@ -472,5 +492,72 @@ impl Cch {
             v = p;
         }
         PathResult { cost: Some(mu), path, stats }
+    }
+}
+
+/// A CCH query replayed one settled vertex per step (the query itself runs up front, so the
+/// counters are exact). Forward-settled cells are `Closed`, backward ones `ClosedBack`.
+pub struct CchSearch {
+    trace: Vec<(u32, bool, bool)>,
+    pos: usize,
+    n: usize,
+    stats: Stats,
+    path: Vec<u32>,
+    result: Stats,
+    cost: Option<Cost>,
+    done: bool,
+}
+
+impl CchSearch {
+    pub fn new(cch: &Cch, s: u32, t: u32, stall: bool) -> Self {
+        let mut trace = Vec::new();
+        let r = cch.query_traced(s, t, stall, Some(&mut trace));
+        CchSearch { trace, pos: 0, n: cch.n, stats: Stats { path_cost: INF, ..Default::default() }, path: r.path, result: r.stats, cost: r.cost, done: false }
+    }
+    pub fn stalled(&self) -> usize {
+        self.trace[..self.pos].iter().filter(|e| e.2).count()
+    }
+}
+
+impl crate::search::Search for CchSearch {
+    fn step(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
+        if self.pos < self.trace.len() {
+            self.pos += 1;
+            self.stats.expanded = self.pos as u64;
+            if self.pos < self.trace.len() {
+                return true;
+            }
+        }
+        self.done = true;
+        self.stats = Stats { expanded: self.trace.len() as u64, path_cost: self.cost.unwrap_or(INF), ..self.result.clone() };
+        false
+    }
+    fn finished(&self) -> bool {
+        self.done
+    }
+    fn stats(&self) -> &Stats {
+        &self.stats
+    }
+    fn path(&self) -> Vec<u32> {
+        if self.done {
+            self.path.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn marks(&self, out: &mut Vec<crate::search::Mark>) {
+        use crate::search::{Mark, MarkKind};
+        out.clear();
+        out.resize(self.n, Mark::default());
+        let total = self.trace.len().max(1) as f32;
+        for (i, &(v, fwd, _)) in self.trace[..self.pos].iter().enumerate() {
+            out[v as usize] = Mark { kind: if fwd { MarkKind::Closed } else { MarkKind::ClosedBack }, t: i as f32 / total };
+        }
+    }
+    fn info(&self) -> Vec<String> {
+        vec![format!("{} settled, {} of them stalled; {} arcs relaxed in the full query", self.pos, self.stalled(), self.result.relaxed)]
     }
 }

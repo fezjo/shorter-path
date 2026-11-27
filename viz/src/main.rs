@@ -12,6 +12,7 @@ use spcore::alt::{Alt, LandmarkStrategy};
 use spcore::ara::AraStar;
 use spcore::astar::AStar;
 use spcore::bidir::BiDijkstra;
+use spcore::cch::{Cch, CchSearch};
 use spcore::ch::{Ch, ChParams, ChSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use spcore::gen::{generate, random_map, MapKind};
@@ -21,6 +22,7 @@ use spcore::hpa::{Hpa, HpaSearch, UpdateStats};
 use spcore::hublabel::{order_by_ch, order_by_degree, HubLabels, HubQuery};
 use spcore::jps::{self, Jps};
 use spcore::phast::Phast;
+use spcore::rr_grid::GridRr;
 use spcore::phast_grid::{pick_targets, PhastSearch};
 use spcore::grid::*;
 use spcore::search::{Mark, MarkKind, Search};
@@ -42,10 +44,12 @@ enum Algo {
     Hpa,
     Jps,
     Es,
+    Cch,
+    Rr,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 12] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*"), (Algo::Jps, "JPS (uniform)"), (Algo::Es, "Even-Shiloach (uniform)")];
+    const ALL: [(Algo, &'static str); 14] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*"), (Algo::Jps, "JPS (uniform)"), (Algo::Es, "Even-Shiloach (uniform)"), (Algo::Cch, "Customizable CH"), (Algo::Rr, "Ramalingam-Reps (all cells)")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -192,12 +196,29 @@ struct EsPane {
     kind: &'static str,
 }
 
+/// Customizable CH on the grid: the structure depends only on the map size, a terrain edit only
+/// re-runs the customization.
+struct CchPane {
+    cch: Cch,
+    snapshot: Grid,
+    /// ms of the last customization and how many cells it followed
+    custom_ms: f64,
+    edits: u32,
+    /// ms of a full CH build on the same terrain, if the user timed one (cleared by edits)
+    ch_rebuild_ms: Option<f64>,
+}
+
+/// Cells above which the CCH and RR panes refuse (they build or repair on the UI thread).
+const CCH_MAX_CELLS: usize = 200 * 200;
+
 struct HpaState {
     hpa: Hpa,
     last_update: Option<UpdateStats>,
 }
 
 struct Pane {
+    cch: Option<CchPane>,
+    rr: Option<GridRr>,
     es: Option<EsPane>,
     /// uniform terrain mode is on (the A* family then gets a heuristic scaled to the uniform cost)
     uniform: bool,
@@ -246,7 +267,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { es: None, uniform: false, hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
+        Pane { cch: None, rr: None, es: None, uniform: false, hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -281,6 +302,39 @@ impl Pane {
         if matches!(self.algo, Algo::Ch | Algo::Phast) && !self.ch_ready(grid) {
             self.start_ch_job(grid);
             return false;
+        }
+        if self.algo == Algo::Cch {
+            if grid.w * grid.h > CCH_MAX_CELLS {
+                self.blocked = Some(format!("the Customizable CH pane is limited to {CCH_MAX_CELLS} cells; this map has {}", grid.w * grid.h));
+                return false;
+            }
+            let fresh = self.cch.as_ref().is_none_or(|c| c.snapshot.w != grid.w || c.snapshot.h != grid.h);
+            if fresh {
+                let mut cch = Cch::for_grid_size(grid.w, grid.h);
+                cch.customize(grid);
+                let custom_ms = cch.stats.customize_ms;
+                self.cch = Some(CchPane { cch, snapshot: grid.clone(), custom_ms, edits: 0, ch_rebuild_ms: None });
+            } else if let Some(c) = &mut self.cch {
+                if c.snapshot != *grid {
+                    c.cch.customize(grid);
+                    c.custom_ms = c.cch.stats.customize_ms;
+                    c.snapshot = grid.clone();
+                    c.edits += 1;
+                    c.ch_rebuild_ms = None;
+                }
+            }
+        }
+        if self.algo == Algo::Rr {
+            if grid.w * grid.h > CCH_MAX_CELLS {
+                self.blocked = Some(format!("the Ramalingam-Reps pane is limited to {CCH_MAX_CELLS} cells; this map has {}", grid.w * grid.h));
+                return false;
+            }
+            let fresh = self.rr.as_ref().is_none_or(|r| r.rr.source != start || r.grid().w != grid.w || r.grid().h != grid.h);
+            if fresh {
+                self.rr = Some(GridRr::new(grid, start));
+            } else if let Some(r) = &mut self.rr {
+                r.sync(grid);
+            }
         }
         if self.algo == Algo::Jps {
             if let Err(m) = jps::applicable(grid) {
@@ -340,6 +394,8 @@ impl Pane {
                 Box::new(AdaptiveAStar::new(g, start, goal, st))
             }
             Algo::Jps => Box::new(Jps::new(g, start, goal)),
+            Algo::Cch => Box::new(CchSearch::new(&self.cch.as_ref().unwrap().cch, start, goal, self.params.ch_stall)),
+            Algo::Rr => Box::new(self.rr.as_ref().unwrap().replay()),
             Algo::Es => {
                 let e = self.es.as_ref().unwrap();
                 Box::new(EsSearch::new(e.base.clone(), &e.tree, e.changes.clone(), e.work.clone(), e.kind, goal))
@@ -946,6 +1002,17 @@ impl App {
         let pane = &mut self.panes[i];
         let col = pane.color;
         let mut pix = vec![Color32::TRANSPARENT; w * h];
+        if let (true, Algo::Cch, Some(c)) = (show_rank, pane.algo, &pane.cch) {
+            if c.cch.n == w * h {
+                let n = c.cch.n.max(1) as f32;
+                for (v, px) in pix.iter_mut().enumerate() {
+                    if grid.cells[v] != WALL {
+                        let t = c.cch.rank[v] as f32 / n;
+                        *px = Color32::from_rgba_unmultiplied((40.0 + 215.0 * t) as u8, (10.0 + 220.0 * t * t) as u8, (90.0 * (1.0 - t)) as u8 + 20, 140);
+                    }
+                }
+            }
+        }
         if let (true, Algo::Ch, Some(c)) = (show_rank, pane.algo, &pane.ch) {
             if c.ch.n == w * h {
                 let n = c.ch.n.max(1) as f32;
@@ -1413,6 +1480,37 @@ impl App {
                         ui.colored_label(Color32::from_rgb(230, 60, 60), "CH stale: terrain changed since the build; routes are for the old map. Rebuild.");
                     }
                 }
+                if pane.algo == Algo::Cch {
+                    if let Some(m) = &pane.blocked {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), m);
+                    }
+                    changed |= ui.checkbox(&mut pane.params.ch_stall, "stall-on-demand").changed();
+                    if let Some(c) = &mut pane.cch {
+                        let st = &c.cch.stats;
+                        ui.label(format!(
+                            "structure (order {:.0} ms + elimination {:.0} ms) built once for a {} x {} map: {} edges, {} lower triangles, {:.1} MB",
+                            st.order_ms, st.structure_ms, grid.w, grid.h, st.edges, st.triangles, c.cch.memory_bytes() as f64 / 1e6
+                        ));
+                        ui.label(format!("customization after the last edit: {:.2} ms ({} edits followed, {} shortcuts on this terrain)", c.custom_ms, c.edits, st.shortcuts));
+                        ui.horizontal(|ui| {
+                            if ui.button("Time a CH rebuild").on_hover_text("builds a Contraction Hierarchy on this terrain now (blocks the window for a moment) to compare with the customization time").clicked() {
+                                let t = std::time::Instant::now();
+                                let _ = Ch::build(&grid, ChParams::default());
+                                c.ch_rebuild_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            if let Some(ms) = c.ch_rebuild_ms {
+                                ui.label(format!("CH rebuild: {ms:.0} ms = {:.0}x the customization", ms / c.custom_ms.max(0.001)));
+                            }
+                        });
+                    }
+                    ui.label("Customizable CH: the contraction order comes from nested dissection (separators ranked last) and does not depend on terrain, so painting only re-runs the lower-triangle pass m(x,y) = min(m(x,y), m(x,z) + m(z,y)). Queries are the same up-only bidirectional search as CH (blue forward, red backward). It needs no witness searches, so it makes more shortcuts and the search spaces are larger than a tuned CH; what it buys is the cheap update.");
+                }
+                if pane.algo == Algo::Rr {
+                    if let Some(m) = &pane.blocked {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), m);
+                    }
+                    ui.label("Ramalingam-Reps: distances from the start to every cell, repaired after each terrain edit instead of recomputed. Turn on the heat map (View tab) for the distance field. Cells expanded by the repair are marked in the closed colour when their distance ended up unchanged and in the backward colour when it changed (everything is the second colour on the first build). Paint a wall near the start and press play: only the affected region is expanded, and the pane says how many cells a full Dijkstra from the start would settle.");
+                }
                 if changed {
                     pane.reset();
                     reset = true;
@@ -1423,8 +1521,8 @@ impl App {
                         egui::Grid::new(format!("stats{i}")).show(ui, |ui| {
                             let route = if st.path_cost < INF {
                                 route_text(st.path_cost, best)
-                            } else if s.finished() && pane.algo == Algo::Es {
-                                "n/a (levels, see below)".into()
+                            } else if s.finished() && matches!(pane.algo, Algo::Es | Algo::Rr) {
+                                if pane.algo == Algo::Es { "n/a (levels, see below)".into() } else { "n/a (distances to every cell)".into() }
                             } else if s.finished() {
                                 "unreachable".into()
                             } else {
@@ -1556,7 +1654,7 @@ impl App {
         ch |= ui.checkbox(&mut self.show_frontier, "frontier").changed();
         ui.checkbox(&mut self.show_path, "path");
         ui.checkbox(&mut self.show_landmarks, "landmarks (ALT)");
-        ch |= ui.checkbox(&mut self.show_rank, "CH rank heat map (dark = contracted first)").changed();
+        ch |= ui.checkbox(&mut self.show_rank, "CH / CCH rank heat map (dark = contracted first)").changed();
         ch |= ui.checkbox(&mut self.show_field, "heat map (learned h, distance field)").changed();
         ui.checkbox(&mut self.show_hpa, "HPA*: clusters, transition nodes, inter-edges");
         ui.checkbox(&mut self.show_hpa_intra, "HPA*: intra-edges (capped)");
@@ -1897,6 +1995,8 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
         "hpa" => vec![Algo::AStar, Algo::Hpa],
         "jps" => vec![Algo::AStar, Algo::Jps],
         "es" => vec![Algo::Es],
+        "cch" => vec![Algo::Ch, Algo::Cch],
+        "rr" => vec![Algo::Rr],
         _ => return None,
     })
 }
@@ -1956,7 +2056,7 @@ impl App {
                     self.terrain_dirty = true;
                     self.reset_all();
                 }
-                if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa")) {
+                if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa" | "cch" | "rr")) {
                     // first search, then walls across the middle of the route (cost increase), then search again
                     self.run_to_end();
                     let (mx, my) = (self.grid.w / 2, self.grid.h / 2);

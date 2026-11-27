@@ -23,6 +23,7 @@ pub mod roadnet;
 pub mod search;
 pub mod road;
 pub mod rr;
+pub mod rr_grid;
 pub mod scaling;
 pub mod traffic;
 
