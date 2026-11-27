@@ -1,0 +1,59 @@
+# Cities and regions for the road-network demos.
+#
+# name    : shown in the GUI; also the cache file name (<cache>/graphs/<name>.sprn)
+# source  : extract file name inside the cache directory (default ~/.cache/shorter-path,
+#           override with SHORTER_PATH_CACHE). `url` is where to get it (download it yourself).
+# bbox    : optional [min_lon, min_lat, max_lon, max_lat] clip; omit for the whole extract
+# centre  : [lon, lat] default map centre (informational)
+# kind    : "city" or "country" (the whole-country entry is for demo 2's headline numbers)
+#
+# Import one:  cargo run --release -p osm-import -- Bratislava
+# Import all whose extract is present:  cargo run --release -p osm-import -- --all
+
+[[city]]
+name = "Bratislava"
+source = "slovakia-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/slovakia-latest.osm.pbf"
+bbox = [16.95, 48.05, 17.25, 48.25]
+centre = [17.107, 48.148]
+kind = "city"
+
+[[city]]
+name = "Berlin"
+source = "berlin-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/germany/berlin-latest.osm.pbf"
+centre = [13.405, 52.52]
+kind = "city"
+
+[[city]]
+name = "Slovakia"
+source = "slovakia-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/slovakia-latest.osm.pbf"
+centre = [19.7, 48.7]
+kind = "country"
+
+# Not downloaded yet (Austria 817 MB, Hungary 331 MB, Czechia 954 MB). Drop the extract into the
+# cache directory and the entry works.
+[[city]]
+name = "Vienna"
+source = "austria-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/austria-latest.osm.pbf"
+bbox = [16.18, 48.11, 16.58, 48.33]
+centre = [16.373, 48.208]
+kind = "city"
+
+[[city]]
+name = "Budapest"
+source = "hungary-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/hungary-latest.osm.pbf"
+bbox = [18.90, 47.35, 19.35, 47.62]
+centre = [19.04, 47.498]
+kind = "city"
+
+[[city]]
+name = "Prague"
+source = "czech-republic-latest.osm.pbf"
+url = "https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf"
+bbox = [14.22, 49.94, 14.71, 50.18]
+centre = [14.42, 50.075]
+kind = "city"

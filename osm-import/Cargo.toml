@@ -1,0 +1,13 @@
+[package]
+name = "osm-import"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+spcore = { path = "../core" }
+osmpbf = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+flate2 = "1"
