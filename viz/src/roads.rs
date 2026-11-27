@@ -541,6 +541,25 @@ impl RoadView {
         self.overlay_dirty = true;
     }
 
+    /// Towns whose position lies inside the loaded graph (within 1 km of some vertex).
+    fn towns_here(&self) -> Vec<(&'static str, u32)> {
+        let Some(l) = &self.loaded else { return Vec::new() };
+        let mut out = Vec::new();
+        for &(name, lon, lat) in TOWNS {
+            let (x, y) = l.rg.project(lon, lat);
+            if x < l.bounds.0 || x > l.bounds.2 || y < l.bounds.1 || y > l.bounds.3 {
+                continue;
+            }
+            if let Some(v) = self.nearest_vertex(x, y) {
+                let (vx, vy) = l.rg.graph.coord(v).unwrap();
+                if (vx - x).hypot(vy - y) < 1000.0 {
+                    out.push((name, v));
+                }
+            }
+        }
+        out
+    }
+
     fn random_pair(&mut self) {
         let Some(l) = &self.loaded else { return };
         let n = l.rg.graph.num_vertices();
@@ -884,6 +903,24 @@ impl RoadView {
         ui.horizontal(|ui| {
             if ui.button("Random far-apart pair").clicked() {
                 self.random_pair();
+            }
+            let towns = self.towns_here();
+            if !towns.is_empty() {
+                egui::ComboBox::from_id_salt("town_pick").selected_text("Town...").show_ui(ui, |ui| {
+                    for (name, v) in &towns {
+                        if ui.selectable_label(false, *name).clicked() {
+                            match self.pick {
+                                Pick::Goal => self.goal = Some(*v),
+                                _ => {
+                                    self.start = Some(*v);
+                                    self.pick = Pick::Goal;
+                                }
+                            }
+                            self.runs.clear();
+                            self.overlay_dirty = true;
+                        }
+                    }
+                });
             }
             if ui.button("Fit view").clicked() {
                 if let Some(l) = &self.loaded {
@@ -1389,3 +1426,15 @@ pub(crate) fn draw_line(img: &mut [Color32], w: usize, h: usize, a: Pos2, b: Pos
         }
     }
 }
+
+/// Large towns for the "Town..." picker (name, lon, lat); shown when inside the loaded graph.
+const TOWNS: &[(&str, f64, f64)] = &[
+    ("Bratislava", 17.107, 48.148), ("Košice", 21.261, 48.717), ("Prešov", 21.239, 49.000),
+    ("Žilina", 18.739, 49.223), ("Banská Bystrica", 19.146, 48.736), ("Nitra", 18.091, 48.308),
+    ("Trnava", 17.588, 48.377), ("Trenčín", 18.040, 48.894), ("Martin", 18.922, 49.066),
+    ("Poprad", 20.298, 49.060), ("Zvolen", 19.126, 48.575), ("Komárno", 18.123, 47.763),
+    ("Michalovce", 21.919, 48.755), ("Lučenec", 19.665, 48.331), ("Dolný Kubín", 19.297, 49.209),
+    ("Berlin Mitte", 13.405, 52.520), ("Berlin Alexanderplatz", 13.413, 52.521), ("Berlin Zoo", 13.332, 52.507),
+    ("Berlin Spandau", 13.200, 52.535), ("Berlin Neukölln", 13.440, 52.481), ("Berlin Pankow", 13.402, 52.569),
+    ("Vienna centre", 16.373, 48.208), ("Prague centre", 14.421, 50.088), ("Budapest centre", 19.040, 47.498),
+];
