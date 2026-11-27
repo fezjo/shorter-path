@@ -14,8 +14,10 @@ use spcore::ch::{Ch, ChParams, ChSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use spcore::gen::{generate, random_map, MapKind};
 use spcore::graph::{Cost, INF};
+use spcore::es::{EsSearch, EsTree, EsWork, LevelChange, UNREACHED};
 use spcore::hpa::{Hpa, HpaSearch, UpdateStats};
 use spcore::hublabel::{order_by_ch, order_by_degree, HubLabels, HubQuery};
+use spcore::jps::{self, Jps};
 use spcore::phast::Phast;
 use spcore::phast_grid::{pick_targets, PhastSearch};
 use spcore::grid::*;
@@ -36,10 +38,12 @@ enum Algo {
     Phast,
     Hub,
     Hpa,
+    Jps,
+    Es,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 10] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*")];
+    const ALL: [(Algo, &'static str); 12] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*"), (Algo::Jps, "JPS (uniform)"), (Algo::Es, "Even-Shiloach (uniform)")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -76,6 +80,25 @@ struct Params {
 
 /// eps values (percent) ARA* can start from; the schedule is this list from the chosen entry on.
 const ARA_LADDER: [u32; 8] = [500, 400, 300, 200, 150, 125, 110, 100];
+
+/// Scale a heuristic by `pct` percent (used in uniform terrain mode).
+/// Every passable cell becomes grass and corner cutting is switched off.
+fn flatten(g: &mut Grid) {
+    for c in g.cells.iter_mut() {
+        if *c != WALL {
+            *c = GRASS;
+        }
+    }
+    g.corner_cutting = false;
+}
+
+fn weigh_u(h: Heur, pct: u64) -> Heur {
+    if pct == 100 {
+        h
+    } else {
+        Box::new(move |u| h(u) * pct / 100)
+    }
+}
 
 fn ara_schedule(start: usize) -> Vec<u32> {
     ARA_LADDER[start.min(ARA_LADDER.len() - 1)..].to_vec()
@@ -157,12 +180,24 @@ struct HlJob {
     ch_order: bool,
 }
 
+/// Even-Shiloach tree kept across edits, plus the last update for replaying.
+struct EsPane {
+    tree: EsTree,
+    base: Vec<u32>,
+    changes: Vec<LevelChange>,
+    work: EsWork,
+    kind: &'static str,
+}
+
 struct HpaState {
     hpa: Hpa,
     last_update: Option<UpdateStats>,
 }
 
 struct Pane {
+    es: Option<EsPane>,
+    /// uniform terrain mode is on (the A* family then gets a heuristic scaled to the uniform cost)
+    uniform: bool,
     hpa: Option<HpaState>,
     hl: Option<HlState>,
     hl_job: Option<HlJob>,
@@ -208,7 +243,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
+        Pane { es: None, uniform: false, hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -244,9 +279,41 @@ impl Pane {
             self.start_ch_job(grid);
             return false;
         }
+        if self.algo == Algo::Jps {
+            if let Err(m) = jps::applicable(grid) {
+                self.blocked = Some(m);
+                return false;
+            }
+        }
+        if self.algo == Algo::Es {
+            if jps::uniform_cost(grid).is_none() {
+                self.blocked = Some("Even-Shiloach needs an unweighted graph: switch on uniform terrain (Map & edit)".into());
+                return false;
+            }
+            let reuse = self.es.as_ref().is_some_and(|e| e.tree.source == start && e.tree.grid.w == grid.w && e.tree.grid.h == grid.h);
+            if reuse && self.es.as_ref().unwrap().tree.grid == *grid {
+                // nothing changed: replay the last update
+            } else if reuse && self.es.as_ref().unwrap().tree.only_deletions(grid) {
+                let e = self.es.as_mut().unwrap();
+                let base = e.tree.level.clone();
+                if let Some((changes, work)) = e.tree.update(grid) {
+                    e.base = base;
+                    e.changes = changes;
+                    e.work = work;
+                    e.kind = "update after deletions (Even-Shiloach)";
+                }
+            } else {
+                let kind = if self.es.is_none() { "build (BFS from the start)" } else { "rebuild from scratch (a wall was removed, or the start moved: the algorithm only handles deletions)" };
+                let (tree, changes, work) = EsTree::build(grid, start);
+                self.es = Some(EsPane { base: vec![UNREACHED; grid.cells.len()], tree, changes, work, kind });
+            }
+        }
         let g = Arc::new(grid.clone());
         let w = self.params.weight_pct as u64;
+        // uniform terrain mode: scale the octile heuristic to the uniform cost so A* is not handicapped
+        let uscale = if self.uniform { jps::uniform_cost(grid).map_or(100, |t| t as u64 * 100 / T_MIN) } else { 100 };
         let weigh = move |h: Heur| -> Heur {
+            let w = w * uscale / 100;
             if w == 100 {
                 h
             } else {
@@ -269,6 +336,11 @@ impl Pane {
                 let st = self.adaptive.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(AdaptiveState::new(grid, goal)))).clone();
                 Box::new(AdaptiveAStar::new(g, start, goal, st))
             }
+            Algo::Jps => Box::new(Jps::new(g, start, goal)),
+            Algo::Es => {
+                let e = self.es.as_ref().unwrap();
+                Box::new(EsSearch::new(e.base.clone(), &e.tree, e.changes.clone(), e.work.clone(), e.kind, goal))
+            }
             Algo::Hpa => Box::new(HpaSearch::new(&self.hpa.as_ref().unwrap().hpa, start, goal)),
             Algo::Hub => Box::new(HubQuery::new(self.hl.as_ref().unwrap().hl.clone(), start, goal)),
             Algo::Phast => {
@@ -281,7 +353,7 @@ impl Pane {
                 let t = self.params.rphast.then_some(&self.phast_targets[..]);
                 Box::new(PhastSearch::new(ch, &ph, start, goal, t))
             }
-            Algo::Ara => Box::new(AraStar::new(g, start, goal, grid.heuristic_owned(goal), ara_schedule(self.params.ara_start))),
+            Algo::Ara => Box::new(AraStar::new(g, start, goal, weigh_u(Box::new(grid.heuristic_owned(goal)), uscale), ara_schedule(self.params.ara_start))),
             Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
             Algo::Alt => {
                 self.ensure_alt(grid);
@@ -459,6 +531,8 @@ struct App {
     show_landmarks: bool,
     show_rank: bool,
     show_field: bool,
+    /// uniform terrain mode: every passable cell costs the same (JPS, Even-Shiloach)
+    uniform: bool,
     show_hpa: bool,
     show_hpa_intra: bool,
     show_shortcuts: bool,
@@ -509,6 +583,7 @@ impl App {
             show_landmarks: true,
             show_rank: true,
             show_field: true,
+            uniform: false,
             show_hpa: true,
             show_hpa_intra: false,
             show_shortcuts: false,
@@ -648,8 +723,10 @@ impl App {
 
     fn advance(&mut self, steps: usize) {
         let (grid, start, goal) = (&self.grid, self.start, self.goal);
+        let uniform = self.uniform;
         let mut any = false;
         for p in self.panes.iter_mut().filter(|p| p.active && !p.stopped) {
+            p.uniform = uniform;
             if !p.ensure_search(grid, start, goal) {
                 any |= p.blocked.is_none(); // still precomputing
                 continue;
@@ -667,7 +744,9 @@ impl App {
     }
 
     fn run_to_end(&mut self) {
+        let uniform = self.uniform;
         for p in self.panes.iter_mut().filter(|p| p.active && !p.stopped) {
+            p.uniform = uniform;
             if p.ensure_search(&self.grid, self.start, self.goal) {
                 p.search.as_mut().unwrap().run();
                 p.overlay_dirty = true;
@@ -734,8 +813,13 @@ impl App {
     }
 
     /// Replace the whole map (new map / corner-cutting toggle), undoably.
-    fn replace_map(&mut self, new_grid: Grid, keep_endpoints: bool) {
+    fn replace_map(&mut self, mut new_grid: Grid, keep_endpoints: bool) {
         let old = Box::new((self.grid.clone(), self.start, self.goal));
+        if self.uniform {
+            let cc = new_grid.corner_cutting;
+            flatten(&mut new_grid);
+            new_grid.corner_cutting = cc;
+        }
         self.grid = new_grid;
         if !keep_endpoints {
             self.place_default_endpoints();
@@ -774,7 +858,10 @@ impl App {
         c.0 >= 0 && c.1 >= 0 && (c.0 as usize) < self.grid.w && (c.1 as usize) < self.grid.h
     }
 
-    fn paint_at(&mut self, c: (i32, i32), terrain: u16) {
+    fn paint_at(&mut self, c: (i32, i32), mut terrain: u16) {
+        if self.uniform && terrain != WALL {
+            terrain = GRASS;
+        }
         let r = self.brush_size as i32 - 1;
         for dy in -r..=r {
             for dx in -r..=r {
@@ -864,7 +951,7 @@ impl App {
                     if v.is_finite() {
                         let t = (v / max).clamp(0.0, 1.0);
                         // distance fields get iso-bands so the shape of the field is readable
-                        let band = if pane.algo == Algo::Phast { 0.7 + 0.3 * (t * 20.0).fract() } else { 1.0 };
+                        let band = if matches!(pane.algo, Algo::Phast | Algo::Es) { 0.7 + 0.3 * (t * 20.0).fract() } else { 1.0 };
                         *px = Color32::from_rgba_unmultiplied(((60.0 + 195.0 * t) * band) as u8, ((20.0 + 60.0 * t) * band) as u8, ((160.0 * (1.0 - t * 0.5)) * band) as u8, 170);
                         has_field = true;
                     }
@@ -879,6 +966,7 @@ impl App {
                 let shade = |t: f32| 0.45 + 0.55 * t; // later settled = brighter
                 let mix = |c: u8| ((c as u16 + 255) / 2) as u8;
                 *px = match m.kind {
+                    MarkKind::Closed if sc && algo == Algo::Es => Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                     MarkKind::Closed if sc => {
                         let k = shade(m.t);
                         Color32::from_rgba_unmultiplied((r as f32 * k) as u8, (g as f32 * k) as u8, (b as f32 * k) as u8, alpha)
@@ -1148,6 +1236,18 @@ impl App {
                     ui.label(format!("schedule: {}", sched.join(" > ")));
                     ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
                 }
+                if pane.algo == Algo::Jps {
+                    if let Some(m) = &pane.blocked {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), m);
+                    }
+                    ui.label("Jump Point Search prunes neighbours that an equal-cost path reaches anyway and jumps along rows, columns and diagonals to the next cell with a forced neighbour. That symmetry exists only when every passable cell costs the same, which is why it needs the uniform terrain mode (Map & edit). Colours: dark = jump points expanded, light = cells the jumps scanned. A* in this mode uses a heuristic scaled to the uniform cost.");
+                }
+                if pane.algo == Algo::Es {
+                    if let Some(m) = &pane.blocked {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), m);
+                    }
+                    ui.label("Even-Shiloach tree: BFS levels (steps from the start, heat bands) maintained under deletions only. Paint walls and run again: the cells whose level went up are drawn white (the cascade), with the work next to what a BFS from scratch would visit. Removing a wall or moving the start rebuilds, because the algorithm cannot handle insertions.");
+                }
                 if pane.algo == Algo::Hpa {
                     changed |= ui.add(egui::Slider::new(&mut pane.params.hpa_b, 4..=32).text("cluster size b")).changed();
                     if ui.button("Rebuild abstract graph").on_hover_text("forget the abstract graph and build it from scratch (edits normally only recompute the affected clusters)").clicked() {
@@ -1288,6 +1388,8 @@ impl App {
                         egui::Grid::new(format!("stats{i}")).show(ui, |ui| {
                             let route = if st.path_cost < INF {
                                 route_text(st.path_cost, best)
+                            } else if s.finished() && pane.algo == Algo::Es {
+                                "n/a (levels, see below)".into()
                             } else if s.finished() {
                                 "unreachable".into()
                             } else {
@@ -1346,6 +1448,16 @@ impl App {
             let mut g = self.grid.clone();
             g.corner_cutting = cc;
             self.replace_map(g, true);
+        }
+        let mut u = self.uniform;
+        if ui.checkbox(&mut u, "uniform terrain (every passable cell costs 1)").on_hover_text("forces all passable cells to grass and corner cutting off; needed for Jump Point Search and the Even-Shiloach tree, which only work on equal-cost grids").changed() {
+            self.uniform = u;
+            if u {
+                let mut g = self.grid.clone();
+                flatten(&mut g);
+                self.replace_map(g, true);
+            }
+            self.reset_all();
         }
         ui.separator();
         ui.label("Generate a map");
@@ -1746,6 +1858,8 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
         "phast" => vec![Algo::Phast, Algo::Phast],
         "hub" => vec![Algo::Hub],
         "hpa" => vec![Algo::AStar, Algo::Hpa],
+        "jps" => vec![Algo::AStar, Algo::Jps],
+        "es" => vec![Algo::Es],
         _ => return None,
     })
 }
@@ -1777,6 +1891,27 @@ impl App {
                 self.grid = g;
                 self.place_default_endpoints();
                 self.terrain_dirty = true;
+                if matches!(self.dbg.demo.as_deref(), Some("jps" | "es")) {
+                    self.uniform = true;
+                    flatten(&mut self.grid);
+                    self.place_default_endpoints();
+                    self.grid.set(self.start as usize % self.grid.w, self.start as usize / self.grid.w, GRASS);
+                    for p in &mut self.panes {
+                        p.uniform = true;
+                    }
+                }
+                if self.dbg.demo.as_deref() == Some("es") {
+                    // build, then wall off a band across the middle with a gap, and repair
+                    self.run_to_end();
+                    let (mx, my) = (self.grid.w / 2, self.grid.h / 2);
+                    for y in 0..self.grid.h {
+                        if y.abs_diff(my) > 3 {
+                            self.grid.set(mx, y, WALL);
+                        }
+                    }
+                    self.terrain_dirty = true;
+                    self.reset_all();
+                }
                 if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa")) {
                     // first search, then walls across the middle of the route (cost increase), then search again
                     self.run_to_end();

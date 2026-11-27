@@ -60,7 +60,9 @@ fn hpa_paths_are_valid_complete_and_close_to_optimal() {
     assert!(sum / cnt as f64 > 0.999);
 }
 
-fn canon(h: &Hpa) -> (Vec<Vec<u32>>, Vec<Vec<(u32, Cost, bool)>>) {
+type Canon = (Vec<Vec<u32>>, Vec<Vec<(u32, Cost, bool)>>);
+
+fn canon(h: &Hpa) -> Canon {
     let adj = h
         .adj
         .iter()
