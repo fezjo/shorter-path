@@ -30,6 +30,14 @@ pub trait Search {
     fn path(&self) -> Vec<u32>;
     /// Fill `out` (resized to the vertex count) with per-vertex drawing marks.
     fn marks(&self, out: &mut Vec<Mark>);
+    /// Extra lines for the pane box (per-iteration tables, badges, ...). Default: none.
+    fn info(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Optional scalar field for a heat map (`NAN` = no value), e.g. learned h-values or distances.
+    fn field(&self) -> Option<Vec<f32>> {
+        None
+    }
     fn run(&mut self) {
         while self.step() {}
     }

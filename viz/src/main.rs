@@ -6,6 +6,7 @@ use scenario::Scenario;
 
 use eframe::egui::{self, Color32, ColorImage, Key, Modifiers, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use spcore::alt::{Alt, LandmarkStrategy};
+use spcore::ara::AraStar;
 use spcore::astar::AStar;
 use spcore::bidir::BiDijkstra;
 use spcore::ch::{Ch, ChParams, ChSearch};
@@ -25,10 +26,11 @@ enum Algo {
     Bidir,
     Alt,
     Ch,
+    Ara,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 5] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH")];
+    const ALL: [(Algo, &'static str); 6] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -49,11 +51,20 @@ struct Params {
     ch: ChParams,
     /// stall-on-demand in the CH query
     ch_stall: bool,
+    /// ARA*: index into `ARA_LADDER` of the first eps; the schedule is every ladder entry from there down
+    ara_start: usize,
+}
+
+/// eps values (percent) ARA* can start from; the schedule is this list from the chosen entry on.
+const ARA_LADDER: [u32; 8] = [500, 400, 300, 200, 150, 125, 110, 100];
+
+fn ara_schedule(start: usize) -> Vec<u32> {
+    ARA_LADDER[start.min(ARA_LADDER.len() - 1)..].to_vec()
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true }
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2 }
     }
 }
 
@@ -181,6 +192,7 @@ impl Pane {
                 Box::new(a)
             }
             Algo::Bidir => Box::new(BiDijkstra::new(g, start, goal)),
+            Algo::Ara => Box::new(AraStar::new(g, start, goal, grid.heuristic_owned(goal), ara_schedule(self.params.ara_start))),
             Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
             Algo::Alt => {
                 self.ensure_alt(grid);
@@ -966,6 +978,17 @@ impl App {
                 if matches!(pane.algo, Algo::AStar | Algo::Alt | Algo::Dijkstra) {
                     changed |= ui.checkbox(&mut pane.params.prefer_larger_g, "tie-break: larger g first").changed();
                 }
+                if pane.algo == Algo::Ara {
+                    let mut i = pane.params.ara_start;
+                    let lbl = |i: usize| format!("{:.2}", ARA_LADDER[i] as f64 / 100.0);
+                    if ui.add(egui::Slider::new(&mut i, 0..=ARA_LADDER.len() - 2).custom_formatter(|v, _| lbl(v as usize)).text("first eps")).changed() {
+                        pane.params.ara_start = i;
+                        changed = true;
+                    }
+                    let sched: Vec<String> = ara_schedule(pane.params.ara_start).iter().map(|&e| format!("{:.2}", e as f64 / 100.0)).collect();
+                    ui.label(format!("schedule: {}", sched.join(" > ")));
+                    ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
+                }
                 if pane.algo == Algo::Alt {
                     ui.add(egui::Slider::new(&mut pane.params.alt_k, 1..=32).text("landmarks"));
                     ui.horizontal(|ui| {
@@ -1053,6 +1076,9 @@ impl App {
                                 ui.end_row();
                             }
                         });
+                        for line in s.info() {
+                            ui.monospace(line);
+                        }
                     }
                     None => {
                         ui.label("(no search yet)");
@@ -1411,6 +1437,14 @@ impl DebugHook {
     }
 }
 
+/// `VIZ_DEMO=<name>` for the stretch algorithms: the panes to create (noise terrain, run to the end).
+fn demo_algos(name: &str) -> Option<Vec<Algo>> {
+    Some(match name {
+        "ara" => vec![Algo::AStar, Algo::Ara],
+        _ => return None,
+    })
+}
+
 impl App {
     fn debug_hook(&mut self, ctx: &egui::Context) {
         if self.dbg.mode_roads && self.mode != Mode::Roads {
@@ -1422,6 +1456,20 @@ impl App {
                 if let Some(r) = &mut self.roads {
                     r.demo(self.dbg.demo.as_deref().unwrap_or("routes"));
                 }
+            } else if let Some(list) = self.dbg.demo.as_deref().and_then(demo_algos) {
+                self.panes.clear();
+                for (slot, a) in list.iter().enumerate() {
+                    let mut p = Pane::new(*a, slot);
+                    p.active = true;
+                    self.panes.push(p);
+                }
+                let mut g = generate(MapKind::Noise, 96, 64, 5, 0);
+                g.corner_cutting = false;
+                self.grid = g;
+                self.place_default_endpoints();
+                self.terrain_dirty = true;
+                self.precompute();
+                self.run_after_precompute = true;
             } else {
                 while self.panes.len() < 5 {
                     let slot = self.panes.len();
