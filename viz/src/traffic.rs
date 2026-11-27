@@ -52,6 +52,17 @@ struct Row {
     path: Vec<u32>,
 }
 
+/// Average over random queries on the current traffic (one entry per method).
+#[derive(Clone, Default)]
+struct AvgRow {
+    name: &'static str,
+    expanded: f64,
+    us: f64,
+    /// answers that differ from Dijkstra on the current weights
+    wrong: usize,
+    queries: usize,
+}
+
 struct City {
     rg: Arc<RoadGraph>,
     tails: Arc<Vec<u32>>,
@@ -534,6 +545,9 @@ pub struct TrafficView {
     cch_info: Option<(CchStats, f64)>,
     cch_auto: bool,
     cch_last_ms: Option<f64>,
+    avg_job: Option<Job<Vec<AvgRow>>>,
+    avg_rows: Vec<AvgRow>,
+    avg_n: usize,
     skipped: Option<String>,
     // driver and background update
     driver: Option<Driver>,
@@ -609,6 +623,9 @@ impl TrafficView {
             cch_info: None,
             cch_auto: true,
             cch_last_ms: None,
+            avg_job: None,
+            avg_rows: Vec::new(),
+            avg_n: 100,
             skipped: None,
             driver: None,
             snap: None,
@@ -638,6 +655,9 @@ impl TrafficView {
         self.congestion = 0.8;
         self.n_incidents = 6;
         self.demo_queue.push_back("incidents");
+        if kind == "avg" {
+            self.demo_queue.extend(["wait", "wait", "wait", "avg"]);
+        }
         if kind == "driver" {
             self.demo_queue.extend(["driver", "drive", "close", "close"]);
         }
@@ -648,6 +668,8 @@ impl TrafficView {
         match step {
             "incidents" => self.add_incidents(),
             "driver" => self.start_driver(),
+            "wait" => {}
+            "avg" => self.start_avg(),
             "drive" => {
                 if let Some(d) = &mut self.driver {
                     for _ in 0..8 {
@@ -672,6 +694,8 @@ impl TrafficView {
         self.cch_job = None;
         self.cch_epoch = None;
         self.cch_last_ms = None;
+        self.avg_job = None;
+        self.avg_rows.clear();
         self.invalidate();
         self.upd = None;
         self.stage1 = None;
@@ -864,8 +888,75 @@ impl TrafficView {
     }
 
     /// Collect finished background work, advance the vehicle and the rush hour, serve requests.
+    /// Average Dijkstra, A*, ALT, CH (and CCH) over random queries on the current weights.
+    /// The four searches run on a worker thread; CCH is not shareable, so a capped sample runs here.
+    fn start_avg(&mut self) {
+        let Some(city) = &self.city else { return };
+        if self.avg_job.is_some() {
+            return;
+        }
+        let (rg, g) = (city.rg.clone(), self.cur.clone());
+        let alt = self.alt.as_ref().map(|p| p.data.clone());
+        let ch = self.ch.as_ref().map(|p| p.data.clone());
+        let (q, n) = (self.avg_n, g.num_vertices());
+        let mut rng = Rng::new(31);
+        let pairs: Vec<(u32, u32)> = (0..q).map(|_| (rng.below(n) as u32, rng.below(n) as u32)).collect();
+        // CCH sample (only when it is customized for the current weights)
+        let mut cch_row = None;
+        if let (Some(c), Some(e)) = (&self.cch, self.cch_epoch) {
+            if e == self.epoch {
+                let m = pairs.len().min(150);
+                let mut row = AvgRow { name: "Customizable CH", queries: m, ..Default::default() };
+                for &(s, t) in &pairs[..m] {
+                    let r = c.query(s, t);
+                    row.expanded += r.stats.expanded as f64 / m as f64;
+                    row.us += r.stats.wall_time_us as f64 / m as f64;
+                    row.wrong += (r.cost != dijkstra(&g, s, t).cost) as usize;
+                }
+                cch_row = Some(row);
+            }
+        }
+        let progress = Arc::new(AtomicUsize::new(0));
+        let pr = progress.clone();
+        let handle = std::thread::spawn(move || {
+            let mut rows: Vec<AvgRow> = ["Dijkstra", "A* (geographic)", "ALT16", "CH"].iter().map(|&name| AvgRow { name, queries: q, ..Default::default() }).collect();
+            if alt.is_none() {
+                rows[2].queries = 0;
+            }
+            if ch.is_none() {
+                rows[3].queries = 0;
+            }
+            for (k, &(s, t)) in pairs.iter().enumerate() {
+                let truth = dijkstra(&g, s, t);
+                let mut add = |i: usize, r: &spcore::astar::PathResult| {
+                    rows[i].expanded += r.stats.expanded as f64 / q as f64;
+                    rows[i].us += r.stats.wall_time_us as f64 / q as f64;
+                    rows[i].wrong += (r.cost != truth.cost) as usize;
+                };
+                add(0, &truth);
+                add(1, &astar(&*g, s, t, rg.geo_heuristic(t)));
+                if let Some(a) = &alt {
+                    add(2, &astar(&*g, s, t, a.heuristic(t, |_| 0)));
+                }
+                if let Some(c) = &ch {
+                    add(3, &ch_query(c, s, t, true));
+                }
+                pr.store(k + 1, Ordering::Relaxed);
+            }
+            rows.retain(|r| r.queries > 0);
+            rows.extend(cch_row);
+            rows
+        });
+        self.avg_job = Some(Job { handle, progress, total: q.max(1) });
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         let mut refresh = false;
+        if self.avg_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            if let Ok(rows) = self.avg_job.take().unwrap().handle.join() {
+                self.avg_rows = rows;
+            }
+        }
         if self.alt_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
             if let Ok((a, ms, snap)) = self.alt_job.take().unwrap().handle.join() {
                 let mb = a.memory_bytes() as f64 / 1e6;
@@ -1376,6 +1467,39 @@ impl TrafficView {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.cch_auto, "customize CCH automatically after each update");
         });
+        ui.separator();
+        ui.strong("Average over random queries (current traffic)");
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.avg_n, 20..=1000).logarithmic(true).text("queries"));
+            if self.avg_job.is_none() && ui.button("Run").clicked() {
+                self.start_avg();
+            }
+        });
+        if let Some(j) = &self.avg_job {
+            let d = j.progress.load(Ordering::Relaxed);
+            ui.add(egui::ProgressBar::new(d as f32 / j.total as f32).text(format!("{d} / {}", j.total)));
+        }
+        if !self.avg_rows.is_empty() {
+            egui::Grid::new("avg_rows").striped(true).show(ui, |ui| {
+                for h in ["method", "expanded", "query", "wrong", "of"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in &self.avg_rows {
+                    ui.label(r.name);
+                    ui.monospace(format!("{:.0}", r.expanded));
+                    ui.monospace(fmt_us(r.us as u64));
+                    if r.wrong > 0 {
+                        ui.colored_label(Color32::from_rgb(240, 90, 80), r.wrong.to_string());
+                    } else {
+                        ui.monospace("0");
+                    }
+                    ui.monospace(r.queries.to_string());
+                    ui.end_row();
+                }
+            });
+            ui.weak("\"wrong\" = differs from Dijkstra on the current weights: a stale CH answers for the old ones. CCH uses at most 150 of the queries.");
+        }
         if let (Some((st, mb)), Some(ch)) = (&self.cch_info, &self.ch) {
             ui.label(format!(
                 "CCH: order {:.0} ms + structure {:.0} ms once (metric independent), {} edges ({} shortcuts), {:.0} MB; customization {:.0} ms vs CH rebuild {:.0} ms",
