@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["core", "viz", "osm-import"]
+
+[profile.release]
+debug = false
+opt-level = 3
+
+[profile.test]
+opt-level = 2
