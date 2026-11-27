@@ -69,5 +69,7 @@ fn a_good_order_makes_smaller_labels() {
     let good = HubLabels::build(&g, &order_by_ch(&ch));
     let bad: Vec<u32> = (0..g.num_vertices() as u32).collect(); // row-major order
     let worse = HubLabels::build(&g, &bad);
+    let deg = HubLabels::build(&g, &order_by_degree(&g, 1));
+    eprintln!("24x24 random map, avg label size: CH order {:.1}, degree order {:.1}, row-major order {:.1}", good.avg_label_size(), deg.avg_label_size(), worse.avg_label_size());
     assert!(good.avg_label_size() < worse.avg_label_size(), "{} vs {}", good.avg_label_size(), worse.avg_label_size());
 }

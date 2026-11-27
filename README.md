@@ -131,3 +131,18 @@ palette =:50 .:100 f:200 ~:400 #:wall
 * `core/src/roadnet.rs` road graph + binary format, `osm-import/` the importer, `cities.toml` the city list.
 * `viz/src/main.rs` the application, `viz/src/scenario.rs` the D* Lite scenario, `viz/src/roads.rs` the road-network mode.
 * Playback extras (grid mode): "Clean reset" forgets ALT/CH data so the next run includes preprocessing; "Precompute" builds it first.
+
+### Tier B / C panes (terrain grid)
+
+New pane algorithms (see `NOTES.md`, "Tier B / Tier C", for details and measured numbers):
+
+| Pane | What to show |
+| --- | --- |
+| ARA* | "first eps" slider (schedule 3 > 2 > 1.5 > ...), one line per iteration with expansions, path cost and the published bound; INCONS in the second frontier colour |
+| Adaptive A* | run, add walls (or move the start), run again: the heat map is the learned h; painting a cheaper terrain turns on the "heuristic stale" badge and the next search resets h |
+| PHAST / RPHAST | distance field of the whole map from the start, or only a target set (clustered around the goal or random); needs the CH build |
+| Hub labels | maps up to 96 x 64; "Inspect label" tool in Map & edit shows a cell's hubs with distances; the query is an animated merge |
+| HPA* | cluster borders, transition nodes and inter-edges in the View tab; the route is longer than the exact one (quality ratio shown); edits recompute only the affected clusters |
+| JPS, Even-Shiloach | only on uniform terrain: tick "uniform terrain" in Map & edit first; Even-Shiloach shows the level cascade after you paint a wall |
+
+`cargo run --release --bin bench tierbc` prints the Tier B/C comparison table (about 45 s).
