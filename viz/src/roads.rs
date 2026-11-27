@@ -7,6 +7,7 @@ use spcore::bidir::BiDijkstra;
 use spcore::ch::{ch_query, Ch, ChParams, ChSearch};
 use spcore::persist::{load_alt, load_ch, save_alt, save_ch};
 use spcore::phast::{table_buckets, Phast, PhastStats, RphastScratch};
+use spcore::hublabel::{order_by_ch, HubLabels};
 use spcore::graph::{Cost, CsrOutOrIn, Graph, INF};
 use spcore::rng::Rng;
 use spcore::roadnet::{available_graphs, load_graph, RoadGraph, CLASS_NAMES};
@@ -86,6 +87,7 @@ enum RTab {
     Routes,
     Iso,
     Table,
+    Hub,
     Scaling,
 }
 
@@ -146,6 +148,10 @@ pub struct RoadView {
     alt_job: Option<Job<(Alt, f64)>>,
     ch: Option<Pre<Ch>>,
     ch_job: Option<Job<(Ch, f64)>>,
+    hl: Option<Pre<HubLabels>>,
+    hl_job: Option<Job<(HubLabels, f64)>>,
+    hl_pending: bool,
+    hl_msg: String,
     pending_run: bool,
     pending_animate: bool,
     playing: bool,
@@ -215,6 +221,10 @@ impl RoadView {
             alt_job: None,
             ch: None,
             ch_job: None,
+            hl: None,
+            hl_job: None,
+            hl_pending: false,
+            hl_msg: String::new(),
             pending_run: false,
             pending_animate: true,
             playing: false,
@@ -269,6 +279,11 @@ impl RoadView {
                 self.pending_table = true;
                 self.start_ch();
             }
+            "hub" => {
+                self.rtab = RTab::Hub;
+                self.hl_pending = true;
+                self.start_ch();
+            }
             "flood" => self.run_all(true),
             _ => self.run_all(false),
         }
@@ -281,6 +296,10 @@ impl RoadView {
         self.ch = None;
         self.alt_job = None;
         self.ch_job = None;
+        self.hl = None;
+        self.hl_job = None;
+        self.hl_pending = false;
+        self.hl_msg.clear();
         self.avg = None;
         self.avg_job = None;
         self.phast = None;
@@ -383,6 +402,119 @@ impl RoadView {
         self.alt_job = Some(Job { handle, progress: Arc::new(AtomicUsize::new(0)), total: 1 });
     }
 
+    fn start_hl(&mut self, ch: Arc<Ch>) {
+        let Some(l) = &self.loaded else { return };
+        let rg = l.rg.clone();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let pr = progress.clone();
+        let total = rg.graph.num_vertices();
+        let handle = std::thread::spawn(move || {
+            let t = Instant::now();
+            let order = order_by_ch(&ch);
+            let h = HubLabels::build_with_progress(&rg.graph, &order, |k| pr.store(k, Ordering::Relaxed));
+            (h, t.elapsed().as_secs_f64() * 1000.0)
+        });
+        self.hl_job = Some(Job { handle, progress, total });
+    }
+
+    fn side_hub(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Hub labels (pruned landmark labeling)");
+        ui.label("Each vertex stores a sorted list of (hub, distance); a query is a merge of two lists. Built in CH order, so a CH is built first if missing.");
+        let n = self.loaded.as_ref().map_or(0, |l| l.rg.graph.num_vertices());
+        if n == 0 {
+            return;
+        }
+        if n > HL_ROAD_MAX_VERTICES {
+            ui.colored_label(Color32::from_rgb(200, 120, 40), format!("skipped: too large ({n} vertices, limit {HL_ROAD_MAX_VERTICES}); pick a city"));
+            return;
+        }
+        if let Some(j) = &self.hl_job {
+            let d = j.progress.load(Ordering::Relaxed);
+            ui.add(egui::ProgressBar::new(d as f32 / j.total.max(1) as f32).text(format!("building labels: {d} / {}", j.total)));
+        } else if self.hl_pending {
+            ui.label("building CH first...");
+            self.start_ch();
+        } else if self.hl.is_none() && ui.button("Build hub labels").clicked() {
+            self.hl_pending = true;
+            self.start_ch();
+        }
+        let Some(hl) = self.hl.as_ref().map(|p| (p.data.clone(), p.ms, p.mb)) else { return };
+        let (h, ms, mb) = hl;
+        ui.label(format!(
+            "built in {ms:.0} ms (incl. CH order), {mb:.1} MB, average label {:.1} entries, largest {}; {} of {} pruned-search visits pruned",
+            h.avg_label_size(),
+            h.max_label_size(),
+            h.stats.pruned,
+            h.stats.visited
+        ));
+        // label size distribution: buckets of the combined out+in label size
+        let sizes: Vec<usize> = (0..h.n).map(|v| h.out[v].len() + h.inn[v].len()).collect();
+        let max = sizes.iter().copied().max().unwrap_or(1).max(1);
+        let bins = 12usize;
+        let mut hist = vec![0usize; bins];
+        for &z in &sizes {
+            hist[(z * bins / (max + 1)).min(bins - 1)] += 1;
+        }
+        let top = hist.iter().copied().max().unwrap_or(1).max(1);
+        ui.label("label size distribution (out + in entries per vertex):");
+        for (i, &c) in hist.iter().enumerate() {
+            let (lo, hi) = (i * (max + 1) / bins, (i + 1) * (max + 1) / bins - 1);
+            ui.horizontal(|ui| {
+                ui.monospace(format!("{lo:>4}-{hi:<4}"));
+                let (r, _) = ui.allocate_exact_size(Vec2::new(160.0 * c as f32 / top as f32 + 1.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(90, 140, 200));
+                ui.label(format!("{c}"));
+            });
+        }
+        ui.separator();
+        ui.strong("Query for the current start / destination");
+        if let (Some(a), Some(b)) = (self.start, self.goal) {
+            let t = Instant::now();
+            let (d, hub, scanned) = h.query(a, b);
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            let exact = self.loaded.as_ref().map(|l| sssp(&l.rg.graph, a, false)[b as usize]);
+            ui.label(format!(
+                "route time {}, merged {} entries ({} + {} in the two labels) in {us:.1} us{}",
+                if d >= INF { "unreachable".to_string() } else { fmt_time(d) },
+                scanned,
+                h.out[a as usize].len(),
+                h.inn[b as usize].len(),
+                match hub {
+                    Some(r) => format!(", best hub = vertex {}", h.order[r as usize]),
+                    None => String::new(),
+                }
+            ));
+            if let Some(e) = exact {
+                if e == d {
+                    ui.label("equals Dijkstra");
+                } else {
+                    ui.colored_label(Color32::RED, format!("DIFFERS from Dijkstra ({})", fmt_time(e)));
+                }
+            }
+        } else {
+            ui.label("Place start and destination on the Routes tab (or pick a town).");
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.avg_n, 100..=5000).logarithmic(true).text("random queries"));
+            if ui.button("Average").clicked() {
+                let mut rng = Rng::new(7);
+                let (mut tot_scan, mut tot_us) = (0u64, 0.0);
+                let q = self.avg_n;
+                for _ in 0..q {
+                    let (a, b) = (rng.below(h.n) as u32, rng.below(h.n) as u32);
+                    let t = Instant::now();
+                    let (_, _, sc) = h.query(a, b);
+                    tot_us += t.elapsed().as_secs_f64() * 1e6;
+                    tot_scan += sc;
+                }
+                self.hl_msg = format!("{q} random queries: {:.1} entries merged and {:.2} us on average", tot_scan as f64 / q as f64, tot_us / q as f64);
+            }
+        });
+        if !self.hl_msg.is_empty() {
+            ui.label(&self.hl_msg);
+        }
+    }
+
     fn start_ch(&mut self) {
         let Some(l) = &self.loaded else { return };
         if self.ch.is_some() || self.ch_job.is_some() {
@@ -421,6 +553,19 @@ impl RoadView {
             if let Ok((c, ms)) = j.handle.join() {
                 let mb = c.memory_bytes() as f64 / 1e6;
                 self.ch = Some(Pre { data: Arc::new(c), ms, mb });
+            }
+        }
+        if self.hl_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            let j = self.hl_job.take().unwrap();
+            if let Ok((h, ms)) = j.handle.join() {
+                let mb = h.memory_bytes() as f64 / 1e6;
+                self.hl = Some(Pre { data: Arc::new(h), ms, mb });
+            }
+        }
+        if self.hl_pending && self.hl.is_none() && self.hl_job.is_none() {
+            if let Some(ch) = self.ch.as_ref().map(|c| c.data.clone()) {
+                self.hl_pending = false;
+                self.start_hl(ch);
             }
         }
         if self.avg_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
@@ -880,7 +1025,7 @@ impl RoadView {
         ui.label(&self.load_msg);
         ui.separator();
         ui.horizontal(|ui| {
-            for (t, n) in [(RTab::Routes, "Routes"), (RTab::Iso, "Isochrones (PHAST)"), (RTab::Table, "Distance tables"), (RTab::Scaling, "Scaling")] {
+            for (t, n) in [(RTab::Routes, "Routes"), (RTab::Iso, "Isochrones (PHAST)"), (RTab::Table, "Distance tables"), (RTab::Hub, "Hub labels"), (RTab::Scaling, "Scaling")] {
                 ui.selectable_value(&mut self.rtab, t, n);
             }
         });
@@ -889,6 +1034,7 @@ impl RoadView {
             RTab::Routes => self.side_routes(ui),
             RTab::Iso => self.side_iso(ui),
             RTab::Table => self.side_table(ui),
+            RTab::Hub => self.side_hub(ui),
             RTab::Scaling => self.scaling.side(ui),
         }
         self.side_about(ui);
@@ -1438,3 +1584,6 @@ const TOWNS: &[(&str, f64, f64)] = &[
     ("Berlin Spandau", 13.200, 52.535), ("Berlin Neukölln", 13.440, 52.481), ("Berlin Pankow", 13.402, 52.569),
     ("Vienna centre", 16.373, 48.208), ("Prague centre", 14.421, 50.088), ("Budapest centre", 19.040, 47.498),
 ];
+
+/// Hub labels are memory-hungry: refuse graphs above this many vertices.
+const HL_ROAD_MAX_VERTICES: usize = 50_000;
