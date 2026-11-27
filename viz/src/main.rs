@@ -14,6 +14,7 @@ use spcore::ch::{Ch, ChParams, ChSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use spcore::gen::{generate, random_map, MapKind};
 use spcore::graph::{Cost, INF};
+use spcore::hpa::{Hpa, HpaSearch, UpdateStats};
 use spcore::hublabel::{order_by_ch, order_by_degree, HubLabels, HubQuery};
 use spcore::phast::Phast;
 use spcore::phast_grid::{pick_targets, PhastSearch};
@@ -34,10 +35,11 @@ enum Algo {
     Adaptive,
     Phast,
     Hub,
+    Hpa,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 9] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels")];
+    const ALL: [(Algo, &'static str); 10] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -68,6 +70,8 @@ struct Params {
     rphast_seed: u64,
     /// hub labels: importance order from a contraction hierarchy (else by degree)
     hl_ch_order: bool,
+    /// HPA*: cluster size
+    hpa_b: usize,
 }
 
 /// eps values (percent) ARA* can start from; the schedule is this list from the chosen entry on.
@@ -79,7 +83,7 @@ fn ara_schedule(start: usize) -> Vec<u32> {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1, hl_ch_order: true }
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1, hl_ch_order: true, hpa_b: 10 }
     }
 }
 
@@ -153,7 +157,13 @@ struct HlJob {
     ch_order: bool,
 }
 
+struct HpaState {
+    hpa: Hpa,
+    last_update: Option<UpdateStats>,
+}
+
 struct Pane {
+    hpa: Option<HpaState>,
     hl: Option<HlState>,
     hl_job: Option<HlJob>,
     /// why this pane cannot run right now (for example a map that is too large)
@@ -198,7 +208,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
+        Pane { hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -210,6 +220,16 @@ impl Pane {
             return true;
         }
         self.blocked = None;
+        if self.algo == Algo::Hpa {
+            let fresh = self.hpa.as_ref().is_none_or(|h| h.hpa.b != self.params.hpa_b || h.hpa.grid.w != grid.w || h.hpa.grid.h != grid.h);
+            if fresh {
+                self.hpa = Some(HpaState { hpa: Hpa::build(grid, self.params.hpa_b), last_update: None });
+            } else if let Some(st) = &mut self.hpa {
+                if st.hpa.grid != *grid {
+                    st.last_update = Some(st.hpa.update(grid));
+                }
+            }
+        }
         if self.algo == Algo::Hub {
             if grid.w * grid.h > HL_MAX_CELLS {
                 self.blocked = Some(format!("hub labels are limited to {HL_MAX_CELLS} cells (about 96 x 64); this map has {}", grid.w * grid.h));
@@ -249,6 +269,7 @@ impl Pane {
                 let st = self.adaptive.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(AdaptiveState::new(grid, goal)))).clone();
                 Box::new(AdaptiveAStar::new(g, start, goal, st))
             }
+            Algo::Hpa => Box::new(HpaSearch::new(&self.hpa.as_ref().unwrap().hpa, start, goal)),
             Algo::Hub => Box::new(HubQuery::new(self.hl.as_ref().unwrap().hl.clone(), start, goal)),
             Algo::Phast => {
                 let ch = self.ch.as_ref().unwrap().ch.clone();
@@ -438,6 +459,8 @@ struct App {
     show_landmarks: bool,
     show_rank: bool,
     show_field: bool,
+    show_hpa: bool,
+    show_hpa_intra: bool,
     show_shortcuts: bool,
     shortcut_cap: usize,
     gen_w: usize,
@@ -486,6 +509,8 @@ impl App {
             show_landmarks: true,
             show_rank: true,
             show_field: true,
+            show_hpa: true,
+            show_hpa_intra: false,
             show_shortcuts: false,
             shortcut_cap: 2000,
             gen_w: 96,
@@ -565,6 +590,7 @@ impl App {
             p.phast = None;
             p.hl = None;
             p.hl_job = None;
+            p.hpa = None;
             p.ch_job = None; // a running build keeps going in the background but its result is dropped
             p.alt = None;
             p.reset();
@@ -1122,6 +1148,22 @@ impl App {
                     ui.label(format!("schedule: {}", sched.join(" > ")));
                     ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
                 }
+                if pane.algo == Algo::Hpa {
+                    changed |= ui.add(egui::Slider::new(&mut pane.params.hpa_b, 4..=32).text("cluster size b")).changed();
+                    if ui.button("Rebuild abstract graph").on_hover_text("forget the abstract graph and build it from scratch (edits normally only recompute the affected clusters)").clicked() {
+                        pane.hpa = None;
+                        pane.reset();
+                        reset = true;
+                    }
+                    if let Some(h) = &pane.hpa {
+                        match &h.last_update {
+                            Some(u) if u.full => ui.label(format!("last edit: full rebuild ({} clusters, {:.1} ms)", u.clusters_total, u.update_us as f64 / 1000.0)),
+                            Some(u) => ui.label(format!("last edit: recomputed {} of {} clusters ({} borders) in {:.2} ms; a full build takes {:.1} ms", u.clusters_recomputed, u.clusters_total, u.borders_recomputed, u.update_us as f64 / 1000.0, h.hpa.stats.build_us as f64 / 1000.0)),
+                            None => ui.label("abstract graph built; edit the terrain and run again to see the incremental update"),
+                        };
+                    }
+                    ui.label("Near-optimal, not optimal: the route is forced through one or two transition cells per entrance, so it can be longer than the exact answer (see route length and the quality ratio below). Colours: blue = abstract nodes expanded, red = cells expanded to connect start and goal to the abstract graph, light = cells expanded while refining. Cluster borders and nodes: View tab.");
+                }
                 if pane.algo == Algo::Hub {
                     changed |= ui.checkbox(&mut pane.params.hl_ch_order, "importance order from a CH (else by degree, random ties)").changed();
                     if let Some(m) = &pane.blocked {
@@ -1369,6 +1411,8 @@ impl App {
         ui.checkbox(&mut self.show_landmarks, "landmarks (ALT)");
         ch |= ui.checkbox(&mut self.show_rank, "CH rank heat map (dark = contracted first)").changed();
         ch |= ui.checkbox(&mut self.show_field, "heat map (learned h, distance field)").changed();
+        ui.checkbox(&mut self.show_hpa, "HPA*: clusters, transition nodes, inter-edges");
+        ui.checkbox(&mut self.show_hpa_intra, "HPA*: intra-edges (capped)");
         ui.checkbox(&mut self.show_shortcuts, "CH shortcuts as lines");
         ui.add(egui::Slider::new(&mut self.shortcut_cap, 100..=20000).logarithmic(true).text("max shortcuts drawn"));
         if ch {
@@ -1597,6 +1641,35 @@ impl App {
                     painter.text(rect.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, format!("label of ({x},{y}): {} out-hubs, {} in-hubs (yellow = near, blue = far)", out.len(), inn.len()), egui::FontId::proportional(14.0), Color32::WHITE);
                 }
             }
+            if let (Algo::Hpa, Some(h), true) = (pane.algo, &pane.hpa, self.show_hpa) {
+                let hp = &h.hpa;
+                if hp.grid.w == self.grid.w && hp.grid.h == self.grid.h {
+                    let line = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90));
+                    for k in 1..hp.cw {
+                        let x = o.x + (k * hp.b) as f32 * cs;
+                        painter.line_segment([Pos2::new(x, o.y), Pos2::new(x, o.y + self.grid.h as f32 * cs)], line);
+                    }
+                    for k in 1..hp.ch {
+                        let y = o.y + (k * hp.b) as f32 * cs;
+                        painter.line_segment([Pos2::new(o.x, y), Pos2::new(o.x + self.grid.w as f32 * cs, y)], line);
+                    }
+                    let r = (cs * 0.3).clamp(1.5, 4.0);
+                    let mut drawn_intra = 0;
+                    for c in 0..hp.cw * hp.ch {
+                        for &n in &hp.nodes[c] {
+                            for e in &hp.adj[n as usize] {
+                                if e.inter && n < e.to {
+                                    painter.line_segment([center(n), center(e.to)], egui::Stroke::new(2.0, Color32::from_rgb(255, 200, 40)));
+                                } else if !e.inter && self.show_hpa_intra && n < e.to && drawn_intra < 4000 {
+                                    drawn_intra += 1;
+                                    painter.line_segment([center(n), center(e.to)], egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)));
+                                }
+                            }
+                            painter.circle_filled(center(n), r, Color32::from_rgb(255, 120, 200));
+                        }
+                    }
+                }
+            }
             if pane.algo == Algo::Phast && pane.params.rphast {
                 let r = (cs * 0.35).clamp(2.0, 5.0);
                 for &t in &pane.phast_targets {
@@ -1672,6 +1745,7 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
         "adaptive" => vec![Algo::AStar, Algo::Adaptive],
         "phast" => vec![Algo::Phast, Algo::Phast],
         "hub" => vec![Algo::Hub],
+        "hpa" => vec![Algo::AStar, Algo::Hpa],
         _ => return None,
     })
 }
@@ -1703,7 +1777,7 @@ impl App {
                 self.grid = g;
                 self.place_default_endpoints();
                 self.terrain_dirty = true;
-                if self.dbg.demo.as_deref() == Some("adaptive") {
+                if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa")) {
                     // first search, then walls across the middle of the route (cost increase), then search again
                     self.run_to_end();
                     let (mx, my) = (self.grid.w / 2, self.grid.h / 2);
