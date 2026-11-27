@@ -3,6 +3,7 @@
 //! the graph (size and current costs) and of the build parameters: a changed graph or parameter
 //! never loads a stale file, it just misses.
 use crate::alt::{Alt, LandmarkStrategy};
+use crate::cch::Cch;
 use crate::ch::{Ch, ChBuildStats, ChEdge, ChParams};
 use crate::graph::{Cost, CsrGraph, Graph};
 use crate::roadnet::cache_dir;
@@ -87,6 +88,7 @@ fn read_file(p: PathBuf) -> Option<Vec<u8>> {
 }
 
 const MAGIC_ALT: u64 = 0x414c_5430_0001;
+const MAGIC_CCH: u64 = 0x4343_4830_0001;
 const MAGIC_CH: u64 = 0x4348_3030_0001;
 
 pub fn save_alt(name: &str, g: &CsrGraph, alt: &Alt) -> io::Result<()> {
@@ -224,6 +226,68 @@ pub fn load_ch(name: &str, g: &CsrGraph, params: &ChParams) -> Option<Ch> {
         let up_in = sides.pop().unwrap();
         let up_out = sides.pop().unwrap();
         Ok(Some(Ch { n, rank, up_out, up_in, shortcuts, build, params: p }))
+    })()
+    .ok()
+    .flatten()
+}
+
+/// Fingerprint of the topology and the vertex coordinates only (no costs): the Customizable CH
+/// structure does not depend on the metric, so traffic changes must not invalidate it.
+pub fn topology_fingerprint(g: &CsrGraph) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    fnv(&mut h, g.num_vertices() as u64);
+    fnv(&mut h, g.num_edges() as u64);
+    for e in 0..g.num_edges() {
+        fnv(&mut h, g.edge_head(e) as u64);
+    }
+    for v in 0..g.num_vertices() as u32 {
+        if let Some((x, y)) = g.coord(v) {
+            fnv(&mut h, x.to_bits());
+            fnv(&mut h, y.to_bits());
+        }
+    }
+    h
+}
+
+/// Save the metric-independent part of a Customizable CH (order and upward structure).
+pub fn save_cch(name: &str, g: &CsrGraph, cch: &Cch) -> io::Result<()> {
+    let (order, up_first, up_to) = cch.structure_parts();
+    let mut w = W(Vec::new());
+    w.u64(MAGIC_CCH);
+    w.u64(topology_fingerprint(g));
+    w.f64(cch.stats.order_ms + cch.stats.structure_ms);
+    for part in [order, up_first, up_to] {
+        w.u64(part.len() as u64);
+        for &x in part {
+            w.u32(x);
+        }
+    }
+    write_file(path(name, "cch"), w)
+}
+
+/// Load a cached structure; the result still needs `customize`. The second value is the time the
+/// original build took (ms).
+pub fn load_cch(name: &str, g: &CsrGraph) -> Option<(Cch, f64)> {
+    let data = read_file(path(name, "cch"))?;
+    let mut r = R(&data);
+    (|| -> io::Result<Option<(Cch, f64)>> {
+        if r.u64()? != MAGIC_CCH || r.u64()? != topology_fingerprint(g) {
+            return Ok(None);
+        }
+        let ms = r.f64()?;
+        let mut parts: Vec<Vec<u32>> = Vec::new();
+        for _ in 0..3 {
+            let k = r.len(4)?;
+            parts.push((0..k).map(|_| r.u32()).collect::<io::Result<_>>()?);
+        }
+        let up_to = parts.pop().unwrap();
+        let up_first = parts.pop().unwrap();
+        let order = parts.pop().unwrap();
+        let n = g.num_vertices();
+        if order.len() != n || up_first.len() != n + 1 || up_first.last().copied() != Some(up_to.len() as u32) {
+            return Ok(None);
+        }
+        Ok(Some((Cch::from_structure(g, order, up_first, up_to), ms)))
     })()
     .ok()
     .flatten()

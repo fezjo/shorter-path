@@ -11,7 +11,7 @@ use spcore::ch::{ch_query, Ch, ChParams};
 use spcore::dstar::DStarLite;
 use spcore::graph::{Cost, CsrGraph, Graph, INF};
 use spcore::rng::Rng;
-use spcore::persist::{load_alt, load_ch, save_alt, save_ch};
+use spcore::persist::{load_alt, load_cch, load_ch, save_alt, save_cch, save_ch};
 use spcore::roadnet::{available_graphs, load_graph, RoadGraph};
 use spcore::rr::DynSssp;
 use spcore::traffic::{costs_decreased, rush_hour, snapshot, Incident, TrafficModel};
@@ -840,7 +840,15 @@ impl TrafficView {
             return;
         }
         let g = self.cur.clone();
-        let handle = std::thread::spawn(move || Cch::build_structure(&*g));
+        let name = self.city.as_ref().map(|c| c.rg.name.clone()).unwrap_or_default();
+        let handle = std::thread::spawn(move || {
+            if let Some((c, _ms)) = load_cch(&name, &g) {
+                return c;
+            }
+            let c = Cch::build_structure(&*g);
+            let _ = save_cch(&name, &g, &c);
+            c
+        });
         self.cch_job = Some(Job { handle, progress: Arc::new(AtomicUsize::new(0)), total: 1 });
     }
 

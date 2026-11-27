@@ -199,6 +199,25 @@ impl Cch {
         }
         let up_to: Vec<u32> = up.iter().flatten().copied().collect();
         drop(up);
+        Self::assemble(graph, order, up_first, up_to, order_ms, t1)
+    }
+
+    /// The metric-independent parts, for caching: (order, up_first, up_to).
+    pub fn structure_parts(&self) -> (&[u32], &[u32], &[u32]) {
+        (&self.order, &self.up_first, &self.up_to)
+    }
+
+    /// Rebuild a structure from cached parts (no metric yet: call `customize`).
+    pub fn from_structure<G: Graph>(graph: &G, order: Vec<u32>, up_first: Vec<u32>, up_to: Vec<u32>) -> Cch {
+        Self::assemble(graph, order, up_first, up_to, 0.0, Instant::now())
+    }
+
+    fn assemble<G: Graph>(graph: &G, order: Vec<u32>, up_first: Vec<u32>, up_to: Vec<u32>, order_ms: f64, t1: Instant) -> Cch {
+        let n = order.len();
+        let mut rank = vec![0u32; n];
+        for (r, &v) in order.iter().enumerate() {
+            rank[v as usize] = r as u32;
+        }
         let m = up_to.len();
         let mut cch = Cch {
             n,

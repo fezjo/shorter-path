@@ -38,3 +38,26 @@ fn alt_and_ch_roundtrip_and_fingerprint_guard() {
     std::fs::write(&p, &bytes[..bytes.len() / 2]).unwrap();
     assert!(load_ch("t", g, &ChParams::default()).is_none());
 }
+
+#[test]
+fn cch_structure_roundtrip_survives_cost_changes() {
+    use spcore::cch::Cch;
+    use spcore::graph::Graph;
+    std::env::set_var("SHORTER_PATH_CACHE", std::env::temp_dir().join(format!("sp-persist-cch-{}", std::process::id())));
+    let rg = synthetic_roadgraph(&RoadParams { w: 16, h: 14, seed: 9, ..Default::default() });
+    let mut g = rg.graph.clone();
+    assert!(load_cch("c", &g).is_none());
+    save_cch("c", &g, &Cch::build_structure(&g)).unwrap();
+    // a metric change must not invalidate the cached structure
+    g.set_cost(0, g.cost(0) + 50);
+    let (mut cch, _) = load_cch("c", &g).expect("structure loads after a cost change");
+    cch.customize(&g);
+    let n = g.num_vertices() as u32;
+    for i in 0..80u32 {
+        let (s, t) = ((i * 41) % n, (i * 73 + 3) % n);
+        assert_eq!(cch.query(s, t).cost, dijkstra(&g, s, t).cost, "{s}->{t}");
+    }
+    // a different topology misses
+    let other = synthetic_roadgraph(&RoadParams { w: 16, h: 14, seed: 10, ..Default::default() });
+    assert!(load_cch("c", &other.graph).is_none());
+}
