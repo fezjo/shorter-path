@@ -119,3 +119,20 @@ fn later_iterations_reuse_work() {
     // the loop stops as soon as the published bound reaches 1 (the paper's `while eps' > 1`)
     assert!(!a.iters.is_empty() && a.iters.len() <= 4);
 }
+
+#[test]
+fn ara_with_alt_heuristic_keeps_its_bounds() {
+    use spcore::alt::{Alt, LandmarkStrategy};
+    use std::sync::Arc;
+    let mut rng = Rng::new(77);
+    for g in grids() {
+        let n = g.num_vertices();
+        let alt = Arc::new(Alt::build(&g, 6, LandmarkStrategy::Farthest, true));
+        for _ in 0..6 {
+            let (s, t) = (rng.below(n) as u32, rng.below(n) as u32);
+            let base = g.heuristic_owned(t);
+            let h = alt.heuristic(t, base);
+            check(&g, s, t, h, &[300, 200, 150, 100], "ara+alt grid");
+        }
+    }
+}

@@ -68,6 +68,7 @@ struct Params {
     ch_stall: bool,
     /// ARA*: index into `ARA_LADDER` of the first eps; the schedule is every ladder entry from there down
     ara_start: usize,
+    ara_alt: bool,
     /// PHAST pane: restrict to a target set (RPHAST) instead of the one-to-all field
     rphast: bool,
     rphast_k: usize,
@@ -108,7 +109,7 @@ fn ara_schedule(start: usize) -> Vec<u32> {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1, hl_ch_order: true, hpa_b: 10 }
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, ara_alt: false, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1, hl_ch_order: true, hpa_b: 10 }
     }
 }
 
@@ -355,7 +356,17 @@ impl Pane {
                 let t = self.params.rphast.then_some(&self.phast_targets[..]);
                 Box::new(PhastSearch::new(ch, &ph, start, goal, t))
             }
-            Algo::Ara => Box::new(AraStar::new(g, start, goal, weigh_u(Box::new(grid.heuristic_owned(goal)), uscale), ara_schedule(self.params.ara_start))),
+            Algo::Ara => {
+                let octile = weigh_u(Box::new(grid.heuristic_owned(goal)), uscale);
+                let h: Heur = if self.params.ara_alt {
+                    self.ensure_alt(grid);
+                    let alt = self.alt.as_ref().unwrap().alt.clone();
+                    Box::new(alt.heuristic(goal, octile))
+                } else {
+                    octile
+                };
+                Box::new(AraStar::new(g, start, goal, h, ara_schedule(self.params.ara_start)))
+            }
             Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
             Algo::Alt => {
                 self.ensure_alt(grid);
@@ -1248,6 +1259,16 @@ impl App {
                     }
                     let sched: Vec<String> = ara_schedule(pane.params.ara_start).iter().map(|&e| format!("{:.2}", e as f64 / 100.0)).collect();
                     ui.label(format!("schedule: {}", sched.join(" > ")));
+                    changed |= ui.checkbox(&mut pane.params.ara_alt, "heuristic: ALT landmarks (max with octile)").changed();
+                    if pane.params.ara_alt {
+                        if pane.alt_stale(&grid) {
+                            ui.colored_label(Color32::from_rgb(230, 60, 60), "landmarks stale: a cost dropped, the bound may no longer hold");
+                        }
+                        if ui.button("Recompute landmarks").clicked() {
+                            pane.rebuild_alt(&grid);
+                            reset = true;
+                        }
+                    }
                     ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
                 }
                 if pane.algo == Algo::Jps {

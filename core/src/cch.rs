@@ -340,6 +340,14 @@ impl Cch {
 
     /// Bidirectional upward Dijkstra on the customized metric.
     pub fn query(&self, s: u32, t: u32) -> PathResult {
+        self.query_opt(s, t, true)
+    }
+
+    /// Same, with stall-on-demand switchable: a settled vertex `v` at distance `d` is not expanded
+    /// if a higher-ranked neighbour `w` already offers a shorter way to it (`d(w) + c(w, v) < d`
+    /// for the forward search, `c(v, w) + d(w) < d` for the backward one). Counted in `stats.relaxed`
+    /// only for arcs actually relaxed, in `expanded` for every settled vertex.
+    pub fn query_opt(&self, s: u32, t: u32, stall: bool) -> PathResult {
         let n = self.n;
         let mut df = vec![INF; n];
         let mut db = vec![INF; n];
@@ -395,6 +403,13 @@ impl Cch {
                 meet = v;
             }
             let (a, b) = (self.up_first[v as usize] as usize, self.up_first[v as usize + 1] as usize);
+            if stall {
+                // the arc v -> w stored here has fwd cost c(v, w) and bwd cost c(w, v)
+                let back = if forward { &self.bwd } else { &self.fwd };
+                if (a..b).any(|i| back[i] < INF && dist[self.up_to[i] as usize].saturating_add(back[i]) < d) {
+                    continue;
+                }
+            }
             for i in a..b {
                 let c = if forward { self.fwd[i] } else { self.bwd[i] };
                 if c >= INF {

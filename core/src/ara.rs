@@ -105,7 +105,11 @@ impl<G: Graph, H: Fn(u32) -> Cost> AraStar<G, H> {
         if g >= INF {
             return INF;
         }
-        g + (self.h)(v) * self.eps_pct() as u64 / 100
+        let h = (self.h)(v);
+        if h >= INF {
+            return INF; // the heuristic proves the goal unreachable from here
+        }
+        g + h * self.eps_pct() as u64 / 100
     }
     fn insert_open(&mut self, v: u32) {
         self.open[v as usize] = true;
@@ -200,7 +204,7 @@ impl<G: Graph, H: Fn(u32) -> Cost> AraStar<G, H> {
             let mut lo = INF;
             for v in 0..self.g.len() {
                 if (self.open[v] || self.incons[v]) && self.g[v] < INF {
-                    lo = lo.min(self.g[v] + (self.h)(v as u32));
+                    lo = lo.min(self.g[v].saturating_add((self.h)(v as u32)).min(INF));
                 }
             }
             let ratio_pct = if lo == 0 || lo >= INF { eps as u64 } else { (g_goal * 100).div_ceil(lo).max(100) };

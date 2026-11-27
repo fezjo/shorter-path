@@ -82,6 +82,9 @@ fn check_cch(g: &CsrGraph, cch: &Cch, rng: &mut Rng, pairs: usize, what: &str) -
         let want = dist(g, s, t);
         let r = cch.query(s, t);
         assert_eq!(r.cost, want, "{what} {s}->{t}");
+        let plain = cch.query_opt(s, t, false);
+        assert_eq!(plain.cost, want, "{what} {s}->{t} without stalling");
+        assert!(r.stats.relaxed <= plain.stats.relaxed, "{what}: stalling relaxed more edges");
         match r.cost {
             Some(c) => validate_path(g, &r.path, s, t, c).unwrap_or_else(|e| panic!("{what} {s}->{t}: {e}")),
             None => {
