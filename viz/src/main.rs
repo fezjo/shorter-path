@@ -14,6 +14,8 @@ use spcore::ch::{Ch, ChParams, ChSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use spcore::gen::{generate, random_map, MapKind};
 use spcore::graph::{Cost, INF};
+use spcore::phast::Phast;
+use spcore::phast_grid::{pick_targets, PhastSearch};
 use spcore::grid::*;
 use spcore::search::{Mark, MarkKind, Search};
 use std::sync::Arc;
@@ -29,10 +31,11 @@ enum Algo {
     Ch,
     Ara,
     Adaptive,
+    Phast,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 7] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*")];
+    const ALL: [(Algo, &'static str); 8] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -55,6 +58,12 @@ struct Params {
     ch_stall: bool,
     /// ARA*: index into `ARA_LADDER` of the first eps; the schedule is every ladder entry from there down
     ara_start: usize,
+    /// PHAST pane: restrict to a target set (RPHAST) instead of the one-to-all field
+    rphast: bool,
+    rphast_k: usize,
+    /// targets are the cells nearest the goal (else random cells over the map)
+    rphast_cluster: bool,
+    rphast_seed: u64,
 }
 
 /// eps values (percent) ARA* can start from; the schedule is this list from the chosen entry on.
@@ -66,7 +75,7 @@ fn ara_schedule(start: usize) -> Vec<u32> {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2 }
+        Params { weight_pct: 100, prefer_larger_g: true, alt_k: 16, alt_strategy: LandmarkStrategy::Farthest, alt_with_octile: true, ch: ChParams::default(), ch_stall: true, ara_start: 2, rphast: true, rphast_k: 30, rphast_cluster: true, rphast_seed: 1 }
     }
 }
 
@@ -142,6 +151,10 @@ struct Pane {
     alt: Option<AltState>,
     /// Adaptive A*: learned h, kept across searches (and edits) for one goal
     adaptive: Option<Arc<std::sync::Mutex<AdaptiveState>>>,
+    /// PHAST sweep structure for `ch` (rebuilt whenever the hierarchy is)
+    phast: Option<Arc<Phast>>,
+    /// RPHAST targets of the current search (for drawing)
+    phast_targets: Vec<u32>,
 }
 
 /// "98.20", or "98.20 (+3.1%)" when longer than the best route found by any pane.
@@ -160,7 +173,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None }
+        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -171,7 +184,7 @@ impl Pane {
         if self.search.is_some() {
             return true;
         }
-        if self.algo == Algo::Ch && !self.ch_ready(grid) {
+        if matches!(self.algo, Algo::Ch | Algo::Phast) && !self.ch_ready(grid) {
             self.start_ch_job(grid);
             return false;
         }
@@ -199,6 +212,16 @@ impl Pane {
             Algo::Adaptive => {
                 let st = self.adaptive.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(AdaptiveState::new(grid, goal)))).clone();
                 Box::new(AdaptiveAStar::new(g, start, goal, st))
+            }
+            Algo::Phast => {
+                let ch = self.ch.as_ref().unwrap().ch.clone();
+                let ph = self.phast.get_or_insert_with(|| Arc::new(Phast::new(&ch))).clone();
+                self.phast_targets.clear();
+                if self.params.rphast {
+                    self.phast_targets = pick_targets(grid, goal, self.params.rphast_k, self.params.rphast_cluster, self.params.rphast_seed);
+                }
+                let t = self.params.rphast.then_some(&self.phast_targets[..]);
+                Box::new(PhastSearch::new(ch, &ph, start, goal, t))
             }
             Algo::Ara => Box::new(AraStar::new(g, start, goal, grid.heuristic_owned(goal), ara_schedule(self.params.ara_start))),
             Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
@@ -244,6 +267,7 @@ impl Pane {
             let job = self.ch_job.take().unwrap();
             if let Ok(ch) = job.handle.join() {
                 self.ch = Some(ChState { ch: Arc::new(ch), snapshot: job.snapshot, params: job.params });
+                self.phast = None;
                 self.reset();
             }
             return true;
@@ -464,6 +488,7 @@ impl App {
     fn clean_reset(&mut self) {
         for p in &mut self.panes {
             p.ch = None;
+            p.phast = None;
             p.ch_job = None; // a running build keeps going in the background but its result is dropped
             p.alt = None;
             p.reset();
@@ -479,7 +504,7 @@ impl App {
             let ch_outdated = p.ch.is_none() || p.ch_stale(&grid);
             match p.algo {
                 Algo::Alt if alt_outdated => p.rebuild_alt(&grid),
-                Algo::Ch if ch_outdated => p.start_ch_job(&grid),
+                Algo::Ch | Algo::Phast if ch_outdated => p.start_ch_job(&grid),
                 _ => {}
             }
             p.reset();
@@ -725,6 +750,7 @@ impl App {
                 }
             }
         }
+        let algo = pane.algo;
         let mut has_field = false;
         if let Some(s) = pane.search.as_ref().filter(|_| show_field) {
             if let Some(f) = s.field() {
@@ -732,7 +758,9 @@ impl App {
                 for (px, &v) in pix.iter_mut().zip(&f) {
                     if v.is_finite() {
                         let t = (v / max).clamp(0.0, 1.0);
-                        *px = Color32::from_rgba_unmultiplied((60.0 + 195.0 * t) as u8, (20.0 + 60.0 * t) as u8, (160.0 * (1.0 - t * 0.5)) as u8, 170);
+                        // distance fields get iso-bands so the shape of the field is readable
+                        let band = if pane.algo == Algo::Phast { 0.7 + 0.3 * (t * 20.0).fract() } else { 1.0 };
+                        *px = Color32::from_rgba_unmultiplied(((60.0 + 195.0 * t) * band) as u8, ((20.0 + 60.0 * t) * band) as u8, ((160.0 * (1.0 - t * 0.5)) * band) as u8, 170);
                         has_field = true;
                     }
                 }
@@ -750,7 +778,8 @@ impl App {
                         let k = shade(m.t);
                         Color32::from_rgba_unmultiplied((r as f32 * k) as u8, (g as f32 * k) as u8, (b as f32 * k) as u8, alpha)
                     }
-                    MarkKind::ClosedBack if sc => {
+                    // the PHAST sweep touches every cell in rank order (scattered): with the heat map on it would hide it
+                    MarkKind::ClosedBack if sc && !(has_field && algo == Algo::Phast) => {
                         let k = shade(m.t);
                         Color32::from_rgba_unmultiplied((b as f32 * k) as u8, (r as f32 * k) as u8, (g as f32 * k) as u8, alpha)
                     }
@@ -1050,8 +1079,21 @@ impl App {
                         reset = true;
                     }
                 }
-                if pane.algo == Algo::Ch {
-                    changed |= ui.checkbox(&mut pane.params.ch_stall, "stall-on-demand (query)").changed();
+                if pane.algo == Algo::Phast {
+                    changed |= ui.checkbox(&mut pane.params.rphast, "RPHAST: only a target set (else the whole map)").changed();
+                    if pane.params.rphast {
+                        changed |= ui.add(egui::Slider::new(&mut pane.params.rphast_k, 1..=500).logarithmic(true).text("targets")).changed();
+                        changed |= ui.checkbox(&mut pane.params.rphast_cluster, "targets clustered around the goal (else random)").changed();
+                        if !pane.params.rphast_cluster {
+                            changed |= ui.add(egui::DragValue::new(&mut pane.params.rphast_seed).prefix("seed ")).changed();
+                        }
+                    }
+                    ui.label("Source = start. PHAST: upward CH search from the source, then one sweep over all cells in descending rank order (heat map = distance field, banded; switch it off in the View tab to see the upward search in blue and the sweep order in red). RPHAST first selects the cells that can matter for the targets (yellow before the sweep; the speckle in the field afterwards), then sweeps only those. Needs the hierarchy below.");
+                }
+                if matches!(pane.algo, Algo::Ch | Algo::Phast) {
+                    if pane.algo == Algo::Ch {
+                        changed |= ui.checkbox(&mut pane.params.ch_stall, "stall-on-demand (query)").changed();
+                    }
                     ui.label("Build parameters (need a rebuild):");
                     ui.add(egui::Slider::new(&mut pane.params.ch.settle_limit, 1..=2000).logarithmic(true).text("witness settle limit"));
                     ui.add(egui::Slider::new(&mut pane.params.ch.hop_limit, 1..=30).text("witness hop limit"));
@@ -1414,6 +1456,13 @@ impl App {
                     }
                 }
             }
+            if pane.algo == Algo::Phast && pane.params.rphast {
+                let r = (cs * 0.35).clamp(2.0, 5.0);
+                for &t in &pane.phast_targets {
+                    painter.circle_filled(center(t), r, Color32::WHITE);
+                    painter.circle_stroke(center(t), r, egui::Stroke::new(1.0, Color32::BLACK));
+                }
+            }
             if self.show_landmarks && pane.algo == Algo::Alt {
                 if let Some(a) = &pane.alt {
                     for &l in &a.alt.landmarks {
@@ -1480,6 +1529,7 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
     Some(match name {
         "ara" => vec![Algo::AStar, Algo::Ara],
         "adaptive" => vec![Algo::AStar, Algo::Adaptive],
+        "phast" => vec![Algo::Phast, Algo::Phast],
         _ => return None,
     })
 }
@@ -1501,6 +1551,9 @@ impl App {
                     let mut p = Pane::new(*a, slot);
                     p.active = true;
                     self.panes.push(p);
+                }
+                if self.dbg.demo.as_deref() == Some("phast") {
+                    self.panes[0].params.rphast = false;
                 }
                 let mut g = generate(MapKind::Noise, 96, 64, 5, 0);
                 g.corner_cutting = false;

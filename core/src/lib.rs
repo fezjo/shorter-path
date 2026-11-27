@@ -11,6 +11,7 @@ pub mod gen;
 pub mod graph;
 pub mod mapfile;
 pub mod phast;
+pub mod phast_grid;
 pub mod grid;
 pub mod rng;
 pub mod roadnet;
