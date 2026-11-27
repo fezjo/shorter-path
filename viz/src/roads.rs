@@ -152,6 +152,7 @@ pub struct RoadView {
     hl_job: Option<Job<(HubLabels, f64)>>,
     hl_pending: bool,
     hl_msg: String,
+    load_job: Option<(String, std::thread::JoinHandle<Result<Loaded, String>>)>,
     pending_run: bool,
     pending_animate: bool,
     playing: bool,
@@ -225,6 +226,7 @@ impl RoadView {
             hl_job: None,
             hl_pending: false,
             hl_msg: String::new(),
+            load_job: None,
             pending_run: false,
             pending_animate: true,
             playing: false,
@@ -289,8 +291,26 @@ impl RoadView {
         }
     }
 
+    /// Load the selected city synchronously (start-up and demos).
     fn load_selected(&mut self) {
         let Some(name) = self.cities.get(self.selected).cloned() else { return };
+        self.reset_for_load();
+        let res = build_loaded(&name);
+        self.apply_loaded(&name, res);
+    }
+
+    /// Load the selected city on a worker thread; `tick` applies the result.
+    fn load_selected_async(&mut self) {
+        let Some(name) = self.cities.get(self.selected).cloned() else { return };
+        self.reset_for_load();
+        self.loaded = None;
+        self.load_msg = format!("loading {name}...");
+        let n2 = name.clone();
+        self.load_job = Some((name, std::thread::spawn(move || build_loaded(&n2))));
+    }
+
+    fn reset_for_load(&mut self) {
+        self.load_job = None;
         self.runs.clear();
         self.alt = None;
         self.ch = None;
@@ -314,35 +334,24 @@ impl RoadView {
         self.goal = None;
         self.base = None;
         self.overlay = None;
-        match load_graph(&name) {
-            Ok(rg) => {
-                let rg = Arc::new(rg);
-                let n = rg.graph.num_vertices();
-                let mut tails = vec![0u32; rg.graph.num_edges()];
-                for u in 0..n as u32 {
-                    for e in rg.graph.out_range(u) {
-                        tails[e] = u;
-                    }
-                }
-                let b = rg.bounds();
-                let size = 400.0;
-                let dim = (((b.2 - b.0) / size) as usize + 1, ((b.3 - b.1) / size) as usize + 1);
-                let mut bucket = vec![Vec::new(); dim.0 * dim.1];
-                for v in 0..n as u32 {
-                    let (x, y) = rg.graph.coord(v).unwrap();
-                    let (bx, by) = (((x - b.0) / size) as usize, ((y - b.1) / size) as usize);
-                    bucket[by * dim.0 + bx].push(v);
-                }
+    }
+
+    fn apply_loaded(&mut self, name: &str, res: Result<Loaded, String>) {
+        match res {
+            Ok(l) => {
+                let b = l.bounds;
                 self.centre = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
                 self.mpp = ((b.2 - b.0) / 900.0).max((b.3 - b.1) / 700.0).max(0.5);
-                self.load_msg = format!("{}: {} vertices, {} edges", name, n, rg.graph.num_edges());
-                self.loaded = Some(Loaded { rg, tails, bucket, bucket_dim: dim, bucket_size: size, bounds: b });
+                self.load_msg = format!("{}: {} vertices, {} edges", name, l.rg.graph.num_vertices(), l.rg.graph.num_edges());
+                self.loaded = Some(l);
             }
             Err(e) => {
                 self.load_msg = format!("cannot load {name}: {e}");
                 self.loaded = None;
             }
         }
+        self.base = None;
+        self.overlay = None;
     }
 
     fn nearest_vertex(&self, x: f64, y: f64) -> Option<u32> {
@@ -541,6 +550,11 @@ impl RoadView {
     /// Collect finished background work; returns true if the UI should repaint soon.
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.scaling.tick(ctx);
+        if self.load_job.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            let (name, h) = self.load_job.take().unwrap();
+            let res = h.join().unwrap_or_else(|_| Err("loader thread panicked".into()));
+            self.apply_loaded(&name, res);
+        }
         if self.alt_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
             let j = self.alt_job.take().unwrap();
             if let Ok((a, ms)) = j.handle.join() {
@@ -1014,7 +1028,7 @@ impl RoadView {
                 }
             });
             if before != self.selected {
-                self.load_selected();
+                self.load_selected_async();
             }
             if ui.button("Rescan").clicked() {
                 let cur = self.cities.get(self.selected).cloned();
@@ -1587,3 +1601,25 @@ const TOWNS: &[(&str, f64, f64)] = &[
 
 /// Hub labels are memory-hungry: refuse graphs above this many vertices.
 const HL_ROAD_MAX_VERTICES: usize = 50_000;
+
+/// Read a city graph and build the nearest-vertex buckets (worker-thread safe).
+fn build_loaded(name: &str) -> Result<Loaded, String> {
+    let rg = Arc::new(load_graph(name).map_err(|e| e.to_string())?);
+    let n = rg.graph.num_vertices();
+    let mut tails = vec![0u32; rg.graph.num_edges()];
+    for u in 0..n as u32 {
+        for e in rg.graph.out_range(u) {
+            tails[e] = u;
+        }
+    }
+    let b = rg.bounds();
+    let size = 400.0;
+    let dim = (((b.2 - b.0) / size) as usize + 1, ((b.3 - b.1) / size) as usize + 1);
+    let mut bucket = vec![Vec::new(); dim.0 * dim.1];
+    for v in 0..n as u32 {
+        let (x, y) = rg.graph.coord(v).unwrap();
+        let (bx, by) = (((x - b.0) / size) as usize, ((y - b.1) / size) as usize);
+        bucket[by * dim.0 + bx].push(v);
+    }
+    Ok(Loaded { rg, tails, bucket, bucket_dim: dim, bucket_size: size, bounds: b })
+}

@@ -31,7 +31,7 @@ side cells passable unless "allow corner cutting" is on. Palette and costs are i
 | PHAST, RPHAST, CH buckets | road-network mode only (isochrones, distance tables) |
 | Customizable CH, Ramalingam-Reps | city-traffic mode only (`core/src/cch.rs`, `rr.rs`) |
 
-Not implemented: LPA*, fog of war, hub labels on the road networks, grid panes for Customizable CH and
+Not implemented: LPA*, fog of war, grid panes for Customizable CH and
 Ramalingam-Reps. Tier B/C on the grid exist, see "Tier B / C panes" at the end (see "Road networks" and "City traffic" below for the road demos).
 See `NOTES.md` for status, decisions and deviations.
 

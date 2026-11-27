@@ -102,8 +102,18 @@
 - **Preprocessing disk cache** (`core/src/persist.rs`, `<cache>/pre/<city>-alt16.bin`, `-ch.bin`): ALT16 and CH of the free-flow graph, keyed by a fingerprint of the graph and the build parameters (a changed graph or parameter misses, a truncated file is ignored). Roads and Traffic mode load from it; "Clean reset" and the manual Recompute/Rebuild buttons ignore it, so the shown times stay real build times (loaded structures keep the original build time, tables show "(cache N ms)"). Slovakia: ALT 4.8 s and CH 3.9-13 s to build against ~100 ms to load. CCH is not cached (structure takes ~1 s on Slovakia).
 - Imported with permission: Hungary, Austria and Czechia extracts -> Budapest (34,915 vertices / 90,664 edges), Vienna, Prague (30,502 / 71,602). Run the Scaling tab again to include them.
 
+### Small gaps closed after the Tier B/C merge
+- **Hub labels on the road networks** (Roads mode, tab "Hub labels", `side_hub` in `viz/src/roads.rs`): builds CH first if missing, labels in CH order on a background thread with progress; refused above 50,000 vertices ("skipped: too large"); shows build time, memory, average/largest label, pruned fraction, a label-size histogram, the merge for the current start/destination (entries merged, best hub, equals-Dijkstra check) and an average over N random queries. Verified by screenshot on Bratislava (average label 32.1 entries, 7.9 MB, 247 ms including CH order). Not done: drawing the hub vertices of a query on the map.
+- **Town picker** in Roads mode (`TOWNS` constant; only towns inside the loaded graph are listed).
+- **ARA\* with ALT** (grid pane checkbox "heuristic: ALT landmarks"; shares the ALT pane's landmark state and stale badge). Bug found and fixed on the way: ALT returns INF for vertices it proves cannot reach the goal and ARA* multiplied that by eps (overflow).
+- **CCH stall-on-demand** (`Cch::query_opt`, default on in `query`). Measured on Berlin it hardly changes `expanded` (507 against 515: stalled vertices still count as settled), it only skips their relaxations.
+- **CCH disk cache** (`persist::save_cch` / `load_cch`): order and upward structure, keyed by a topology and coordinate fingerprint, so traffic cost changes do not invalidate it. Berlin structure: ~0.5 s from the cache against ~1 s built.
+- **Averages after a traffic update** (City traffic, table: "Average over random queries"): Dijkstra, A*, ALT, CH on a worker thread, CCH on a capped sample (150) on the UI thread; "wrong" counts answers that differ from Dijkstra on the current weights (Berlin, stale CH: 100 of 100).
+- **Road-mode city loading** runs on a worker thread (selector change). City traffic mode still loads synchronously.
+- `bench_scaling [queries]` reruns the Scaling tab's cache headless.
+
 ### Not started
-Road demos still missing: hub labels on the road networks (the core code is directed and tested on `road.rs`, only the grid pane exists). Also not done: town list for picking points, LPA*, fog of war, grid UI for Customizable CH and Ramalingam-Reps (they exist in core, used by demo 3 only). Tier B/C on the grid are done, see the next section.
+Still missing: LPA* (Figure 2), fog of war, grid panes for Customizable CH and Ramalingam-Reps (they exist in core and are used by demo 3 only), CH partial update on a changed city, HPA* multi-level and path smoothing, loading in City traffic mode off the UI thread. Tier B/C on the grid are done, see the next section.
 
 ## Tier B / Tier C (branch `tier-bc`, grid UI)
 
@@ -152,7 +162,6 @@ LPA* (Figure 2), fog of war, ES insertions (not part of the algorithm), HPA* mul
 1. Manual GUI pass over the new panes (see environment notes above).
 2. Optional: LPA* (Figure 2) on the D* Lite machinery; fog of war for the scenario.
 3. Grid panes for Customizable CH and Ramalingam-Reps (core modules `cch.rs`, `rr.rs` exist).
-4. Hub labels pane for the road networks (`hublabel.rs` takes any `Graph`; use `order_by_ch`).
 5. (done) `cargo clippy --all-targets` is clean.
 6. (done for counts) `cargo run --release -p spcore --bin bench_scaling [queries]` reran all six graphs (300 queries) and refreshed the Scaling cache. Expanded Dijkstra / CH: Bratislava 3689/73, Vienna 10305/124, Berlin 14629/162, Prague 15538/129, Budapest 17670/142, Slovakia 75706/117. The machine was under load (load average ~9), so quote times only after a rerun on a quiet machine.
 6b. (done) Roads mode has a "Town..." picker (`TOWNS` in `viz/src/roads.rs`: Slovak towns plus a few centres; only towns inside the loaded graph are listed). Not checked in the GUI.
