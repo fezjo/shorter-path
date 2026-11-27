@@ -5,6 +5,7 @@ mod scenario;
 use scenario::Scenario;
 
 use eframe::egui::{self, Color32, ColorImage, Key, Modifiers, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
+use spcore::adaptive::{AdaptiveAStar, AdaptiveState};
 use spcore::alt::{Alt, LandmarkStrategy};
 use spcore::ara::AraStar;
 use spcore::astar::AStar;
@@ -27,10 +28,11 @@ enum Algo {
     Alt,
     Ch,
     Ara,
+    Adaptive,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 6] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*")];
+    const ALL: [(Algo, &'static str); 7] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -138,6 +140,8 @@ struct Pane {
     overlay_tex: Option<TextureHandle>,
     overlay_dirty: bool,
     alt: Option<AltState>,
+    /// Adaptive A*: learned h, kept across searches (and edits) for one goal
+    adaptive: Option<Arc<std::sync::Mutex<AdaptiveState>>>,
 }
 
 /// "98.20", or "98.20 (+3.1%)" when longer than the best route found by any pane.
@@ -156,7 +160,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None }
+        Pane { ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -192,6 +196,10 @@ impl Pane {
                 Box::new(a)
             }
             Algo::Bidir => Box::new(BiDijkstra::new(g, start, goal)),
+            Algo::Adaptive => {
+                let st = self.adaptive.get_or_insert_with(|| Arc::new(std::sync::Mutex::new(AdaptiveState::new(grid, goal)))).clone();
+                Box::new(AdaptiveAStar::new(g, start, goal, st))
+            }
             Algo::Ara => Box::new(AraStar::new(g, start, goal, grid.heuristic_owned(goal), ara_schedule(self.params.ara_start))),
             Algo::Ch => Box::new(ChSearch::new(self.ch.as_ref().unwrap().ch.clone(), start, goal, self.params.ch_stall)),
             Algo::Alt => {
@@ -332,6 +340,7 @@ struct App {
     show_path: bool,
     show_landmarks: bool,
     show_rank: bool,
+    show_field: bool,
     show_shortcuts: bool,
     shortcut_cap: usize,
     gen_w: usize,
@@ -378,6 +387,7 @@ impl App {
             show_path: true,
             show_landmarks: true,
             show_rank: true,
+            show_field: true,
             show_shortcuts: false,
             shortcut_cap: 2000,
             gen_w: 96,
@@ -698,6 +708,7 @@ impl App {
         let alpha = if self.overlaid { 80 } else { 160 };
         let open_alpha = if self.overlaid { 140 } else { 230 };
         let show_rank = self.show_rank;
+        let show_field = self.show_field;
         let grid = &self.grid;
         let pane = &mut self.panes[i];
         let col = pane.color;
@@ -714,6 +725,20 @@ impl App {
                 }
             }
         }
+        let mut has_field = false;
+        if let Some(s) = pane.search.as_ref().filter(|_| show_field) {
+            if let Some(f) = s.field() {
+                let max = f.iter().copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max).max(1e-6);
+                for (px, &v) in pix.iter_mut().zip(&f) {
+                    if v.is_finite() {
+                        let t = (v / max).clamp(0.0, 1.0);
+                        *px = Color32::from_rgba_unmultiplied((60.0 + 195.0 * t) as u8, (20.0 + 60.0 * t) as u8, (160.0 * (1.0 - t * 0.5)) as u8, 170);
+                        has_field = true;
+                    }
+                }
+            }
+        }
+        let alpha = if has_field { alpha.min(60) } else { alpha };
         if let Some(s) = &pane.search {
             s.marks(&mut pane.marks);
             for (px, m) in pix.iter_mut().zip(&pane.marks) {
@@ -989,6 +1014,18 @@ impl App {
                     ui.label(format!("schedule: {}", sched.join(" > ")));
                     ui.label("Each iteration expands a state at most once; INCONS (red-purple) holds states whose g dropped after they were expanded. The published bound eps' = min(eps, g(goal) / min over OPEN and INCONS of g+h) can reach 1 before eps does, and then the search stops.");
                 }
+                if pane.algo == Algo::Adaptive {
+                    let stale = pane.adaptive.as_ref().is_some_and(|a| a.lock().unwrap().is_stale(&grid));
+                    if stale {
+                        ui.colored_label(Color32::from_rgb(230, 60, 60), "heuristic stale: a cost decreased since h was learned; the next search resets h to octile");
+                    }
+                    if ui.button("Forget learned h").clicked() {
+                        pane.adaptive = None;
+                        pane.reset();
+                        reset = true;
+                    }
+                    ui.label("Repeat the search after edits that only add cost (walls, slower terrain) or from a moved start: h(s) = g* - g(s) learned on the closed cells makes the next search cheaper. Generalized Adaptive A* would also cope with cost decreases (not implemented: we reset instead). Heat map (View tab) = learned h minus octile.");
+                }
                 if pane.algo == Algo::Alt {
                     ui.add(egui::Slider::new(&mut pane.params.alt_k, 1..=32).text("landmarks"));
                     ui.horizontal(|ui| {
@@ -1179,6 +1216,7 @@ impl App {
         ui.checkbox(&mut self.show_path, "path");
         ui.checkbox(&mut self.show_landmarks, "landmarks (ALT)");
         ch |= ui.checkbox(&mut self.show_rank, "CH rank heat map (dark = contracted first)").changed();
+        ch |= ui.checkbox(&mut self.show_field, "heat map (learned h, distance field)").changed();
         ui.checkbox(&mut self.show_shortcuts, "CH shortcuts as lines");
         ui.add(egui::Slider::new(&mut self.shortcut_cap, 100..=20000).logarithmic(true).text("max shortcuts drawn"));
         if ch {
@@ -1441,6 +1479,7 @@ impl DebugHook {
 fn demo_algos(name: &str) -> Option<Vec<Algo>> {
     Some(match name {
         "ara" => vec![Algo::AStar, Algo::Ara],
+        "adaptive" => vec![Algo::AStar, Algo::Adaptive],
         _ => return None,
     })
 }
@@ -1468,6 +1507,16 @@ impl App {
                 self.grid = g;
                 self.place_default_endpoints();
                 self.terrain_dirty = true;
+                if self.dbg.demo.as_deref() == Some("adaptive") {
+                    // first search, then walls across the middle of the route (cost increase), then search again
+                    self.run_to_end();
+                    let (mx, my) = (self.grid.w / 2, self.grid.h / 2);
+                    for y in my - 6..my + 6 {
+                        self.grid.set(mx, y, WALL);
+                    }
+                    self.terrain_dirty = true;
+                    self.reset_all();
+                }
                 self.precompute();
                 self.run_after_precompute = true;
             } else {

@@ -1,4 +1,5 @@
 //! Shortest-path algorithms behind a `Graph` abstraction. No GUI dependencies.
+pub mod adaptive;
 pub mod alt;
 pub mod ara;
 pub mod astar;
