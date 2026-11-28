@@ -117,8 +117,13 @@
 - **Ramalingam-Reps pane** (`Algo::Rr`; `core/src/rr_grid.rs`, test `core/tests/rr_grid.rs`). `GridRr` keeps a `DynSssp<Grid>` for the start across edits (a moved start or new map size rebuilds), diffs the edited neighbourhoods with `diff_edges`, repairs, and records the expansion order (`DynSssp::order`), which `RrReplay` plays back as a `Search` (expanded cells whose distance changed in the second colour). The heat map is the distance field. Counters: expansions, `||delta||`, cells changed, relaxed/pushed of the repair, and the cells a Dijkstra from scratch would settle. Demo (noise map, a 1x12 wall in the middle): 62 expansions, 37 cells changed, against 5,814 for a rerun. Test: field equals Dijkstra after random batches (both corner-cutting settings, toggled mid-way), each repair at most 2n expansions, a far single wall repairs with under a quarter of the scratch work.
 - Demo screenshots: `VIZ_DEMO=cch` (CH and CCH panes) and `VIZ_DEMO=rr`.
 
+### LPA* and fog of war
+- **LPA\*** (`core/src/lpa.rs`, test `core/tests/lpa.rs`): Figure 2 exactly (forward from a fixed start, loop `U.TopKey < CalculateKey(goal) or rhs(goal) != g(goal)`, so `g(goal)` is final when it returns, unlike the optimized D* Lite). `LpaStar<G>` is generic over `Graph`; `GridLpa` keeps it across terrain edits (diffing edited neighbourhoods like D* Lite) and records each batch's expansion order; `LpaReplay` plays it back as a `Search`. Grid pane "LPA*": start and goal fixed (moving either starts over), counters per repair against A* from scratch on the same map and the running totals; heat map = g. Tests: distance equals Dijkstra and path valid after random edit batches (both corner-cutting settings, toggled mid-way, unreachable goals), repairs cheaper than an A* rerun for walls on the route. Demo (noise map, 1x12 wall on the route): 62 expansions against 3,801 for A* from scratch. LPA* is not in the D* Lite scenario (the robot moves there; that is what D* Lite is for).
+- **Fog of war** (`core/src/fog.rs`, test `core/tests/fog.rs`; scenario in `viz/src/scenario.rs`): the robot plans on a belief map that starts as all grass (free-space assumption) and learns the true terrain (the map the user paints) inside a Euclidean sensor disc, radius 1-30 (default 6). A tick is: look around, step, look again, so an edit within range is known before the robot commits to a step and it never walks into a wall it could see. D* Lite and the A* rerun both work on the belief, so the comparison is fair; A* rerun and D* Lite counts include the many tiny batches caused by new cells coming into view, which makes the "x less work" ratio large and a little flattering (60 steps in the demo: 102x). Unseen cells are darkened and the sensor circle is drawn. Tests: the robot reaches every goal reachable in the true map without stepping into a wall (30 random maps, radii 2-6, both corner-cutting rules), and survives random edits while walking; sensor disc and belief checks. Without fog, edits are now also applied before the step (not only after it).
+- Demo screenshots: `VIZ_DEMO=fog` (scenario with fog on a rooms map, 60 steps in) and `VIZ_DEMO=lpa`.
+
 ### Not started
-Still missing: LPA* (Figure 2), fog of war, CH partial update on a changed city, HPA* multi-level and path smoothing, loading in City traffic mode off the UI thread. Tier B/C on the grid are done, see the next section.
+Still missing: CH partial update on a changed city, HPA* multi-level and path smoothing, loading in City traffic mode off the UI thread. Tier B/C on the grid are done, see the next section.
 
 ## Tier B / Tier C (branch `tier-bc`, grid UI)
 
@@ -165,7 +170,7 @@ LPA* (Figure 2), fog of war, ES insertions (not part of the algorithm), HPA* mul
 
 ### Next steps for a new agent
 1. Manual GUI pass over the new panes (see environment notes above).
-2. Optional: LPA* (Figure 2) on the D* Lite machinery; fog of war for the scenario.
+2. Remaining optional work: CH partial update on a changed city, HPA* multi-level and path smoothing, City traffic mode loading off the UI thread.
 5. (done) `cargo clippy --all-targets` is clean.
 6. (done for counts) `cargo run --release -p spcore --bin bench_scaling [queries]` reran all six graphs (300 queries) and refreshed the Scaling cache. Expanded Dijkstra / CH: Bratislava 3689/73, Vienna 10305/124, Berlin 14629/162, Prague 15538/129, Budapest 17670/142, Slovakia 75706/117. The machine was under load (load average ~9), so quote times only after a rerun on a quiet machine.
 6b. (done) Roads mode has a "Town..." picker (`TOWNS` in `viz/src/roads.rs`: Slovak towns plus a few centres; only towns inside the loaded graph are listed). Not checked in the GUI.

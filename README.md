@@ -26,12 +26,13 @@ side cells passable unless "allow corner cutting" is on. Palette and costs are i
 | Dijkstra, A* | one engine; A* uses `t_min` x octile; ties prefer larger g; weight and tie-break are tunable |
 | Bidirectional Dijkstra | stops on `top_f + top_b >= mu` |
 | ALT | 1-32 landmarks, `farthest` or `planar`, max with octile; "landmarks stale" badge when a cost drops |
-| D* Lite | the optimized Figure 4 version, in scenario mode (robot + live edits + A* rerun comparison) |
+| D* Lite | the optimized Figure 4 version, in scenario mode (robot + live edits + A* rerun comparison); optional fog of war (sensor radius, unknown cells assumed grass) |
+| LPA* | Figure 2, fixed start: a pane that repairs its search after each edit, with the A* rerun next to it |
 | Contraction Hierarchies | built on a background thread; stall-on-demand; rank heat map; shortcuts; stale badge |
 | PHAST, RPHAST, CH buckets | road-network mode only (isochrones, distance tables) |
 | Customizable CH, Ramalingam-Reps | grid panes (below) and the city-traffic mode (`core/src/cch.rs`, `rr.rs`) |
 
-Not implemented: LPA*, fog of war. Tier B/C on the grid exist, see "Tier B / C panes" at the end (see "Road networks" and "City traffic" below for the road demos).
+Tier B/C on the grid exist, see "Tier B / C panes" at the end (see "Road networks" and "City traffic" below for the road demos).
 See `NOTES.md` for status, decisions and deviations.
 
 ## Using the GUI

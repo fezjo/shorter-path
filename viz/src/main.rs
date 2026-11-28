@@ -22,6 +22,7 @@ use spcore::hpa::{Hpa, HpaSearch, UpdateStats};
 use spcore::hublabel::{order_by_ch, order_by_degree, HubLabels, HubQuery};
 use spcore::jps::{self, Jps};
 use spcore::phast::Phast;
+use spcore::lpa::GridLpa;
 use spcore::rr_grid::GridRr;
 use spcore::phast_grid::{pick_targets, PhastSearch};
 use spcore::grid::*;
@@ -46,10 +47,11 @@ enum Algo {
     Es,
     Cch,
     Rr,
+    Lpa,
 }
 
 impl Algo {
-    const ALL: [(Algo, &'static str); 14] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*"), (Algo::Jps, "JPS (uniform)"), (Algo::Es, "Even-Shiloach (uniform)"), (Algo::Cch, "Customizable CH"), (Algo::Rr, "Ramalingam-Reps (all cells)")];
+    const ALL: [(Algo, &'static str); 15] = [(Algo::Dijkstra, "Dijkstra"), (Algo::Bidir, "Bidirectional"), (Algo::AStar, "A*"), (Algo::Alt, "ALT"), (Algo::Ch, "CH"), (Algo::Ara, "ARA*"), (Algo::Adaptive, "Adaptive A*"), (Algo::Phast, "PHAST / RPHAST"), (Algo::Hub, "Hub labels"), (Algo::Hpa, "HPA*"), (Algo::Jps, "JPS (uniform)"), (Algo::Es, "Even-Shiloach (uniform)"), (Algo::Cch, "Customizable CH"), (Algo::Rr, "Ramalingam-Reps (all cells)"), (Algo::Lpa, "LPA*")];
     fn name(self) -> &'static str {
         Self::ALL.iter().find(|a| a.0 == self).unwrap().1
     }
@@ -219,6 +221,7 @@ struct HpaState {
 struct Pane {
     cch: Option<CchPane>,
     rr: Option<GridRr>,
+    lpa: Option<GridLpa>,
     es: Option<EsPane>,
     /// uniform terrain mode is on (the A* family then gets a heuristic scaled to the uniform cost)
     uniform: bool,
@@ -267,7 +270,7 @@ impl Pane {
         self.search.as_ref().map(|s| s.stats().path_cost).filter(|&c| c < INF)
     }
     fn new(algo: Algo, idx: usize) -> Self {
-        Pane { cch: None, rr: None, es: None, uniform: false, hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
+        Pane { cch: None, rr: None, lpa: None, es: None, uniform: false, hpa: None, hl: None, hl_job: None, blocked: None, ch: None, ch_job: None, color: pane_color(idx), active: idx == 0, stopped: false, hidden: false, algo, params: Params::default(), search: None, marks: Vec::new(), overlay_tex: None, overlay_dirty: true, alt: None, adaptive: None, phast: None, phast_targets: Vec::new() }
     }
     fn reset(&mut self) {
         self.search = None;
@@ -336,6 +339,14 @@ impl Pane {
                 r.sync(grid);
             }
         }
+        if self.algo == Algo::Lpa {
+            let fresh = self.lpa.as_ref().is_none_or(|l| l.lpa.start != start || l.lpa.goal != goal || l.grid().w != grid.w || l.grid().h != grid.h);
+            if fresh {
+                self.lpa = Some(GridLpa::new(grid, start, goal));
+            } else if let Some(l) = &mut self.lpa {
+                l.sync(grid);
+            }
+        }
         if self.algo == Algo::Jps {
             if let Err(m) = jps::applicable(grid) {
                 self.blocked = Some(m);
@@ -396,6 +407,7 @@ impl Pane {
             Algo::Jps => Box::new(Jps::new(g, start, goal)),
             Algo::Cch => Box::new(CchSearch::new(&self.cch.as_ref().unwrap().cch, start, goal, self.params.ch_stall)),
             Algo::Rr => Box::new(self.rr.as_ref().unwrap().replay()),
+            Algo::Lpa => Box::new(self.lpa.as_ref().unwrap().replay()),
             Algo::Es => {
                 let e = self.es.as_ref().unwrap();
                 Box::new(EsSearch::new(e.base.clone(), &e.tree, e.changes.clone(), e.work.clone(), e.kind, goal))
@@ -578,6 +590,9 @@ struct App {
     dbg: DebugHook,
     tab: Tab,
     scn: Option<Scenario>,
+    /// scenario: the robot senses only within `fog_radius` cells (unknown cells assumed grass)
+    fog: bool,
+    fog_radius: u32,
     run_after_precompute: bool,
     running: bool,
     speed: f32,
@@ -634,6 +649,8 @@ impl App {
             overlaid: false,
             tool: Tool::Paint,
             scn: None,
+            fog: false,
+            fog_radius: 6,
             run_after_precompute: false,
             running: false,
             speed: 1.5,
@@ -693,9 +710,13 @@ impl App {
         }
     }
 
+    fn new_scenario(&self) -> Scenario {
+        Scenario::new(&self.grid, self.start, self.goal, self.fog.then_some(self.fog_radius))
+    }
+
     fn restart_scenario(&mut self) {
         if self.scn.is_some() {
-            self.scn = Some(Scenario::new(&self.grid, self.start, self.goal));
+            self.scn = Some(self.new_scenario());
             self.panes[0].overlay_dirty = true;
         }
     }
@@ -705,7 +726,7 @@ impl App {
             if s.compatible(&self.grid) {
                 s.tick(&self.grid);
             } else {
-                s = Scenario::new(&self.grid, self.start, self.goal);
+                s = self.new_scenario();
             }
             self.scn = Some(s);
             self.panes[0].overlay_dirty = true;
@@ -980,7 +1001,9 @@ impl App {
                 let mut pix = vec![Color32::TRANSPARENT; w * h];
                 for (v, px) in pix.iter_mut().enumerate() {
                     let fresh = d.expanded_in[v] == d.batch && d.stats.expanded > 0;
+                    let fogged = scn.fog.as_ref().is_some_and(|f| !f.seen[v]);
                     *px = match d.state(v as u32) {
+                        spcore::dstar::VState::Unseen | spcore::dstar::VState::Consistent if fogged => Color32::from_rgba_unmultiplied(0, 0, 0, 150),
                         spcore::dstar::VState::Unseen => Color32::TRANSPARENT,
                         _ if fresh => Color32::from_rgba_unmultiplied(255, 255, 255, 200),
                         spcore::dstar::VState::Consistent => Color32::from_rgba_unmultiplied(0, 170, 170, 90),
@@ -1156,7 +1179,7 @@ impl App {
             Tab::Algo => {
                 let mut on = self.scn.is_some();
                 if ui.checkbox(&mut on, "D* Lite scenario (robot walks while you edit)").changed() {
-                    self.scn = on.then(|| Scenario::new(&self.grid, self.start, self.goal));
+                    self.scn = on.then(|| self.new_scenario());
                     self.overlaid = false;
                     self.running = false;
                     self.panes[0].overlay_dirty = true;
@@ -1194,6 +1217,14 @@ impl App {
     }
 
     fn scenario_panel(&mut self, ui: &mut egui::Ui) {
+        let mut restart = ui.checkbox(&mut self.fog, "fog of war (the robot senses only nearby cells)").changed();
+        if self.fog {
+            restart |= ui.add(egui::Slider::new(&mut self.fog_radius, 1..=30).text("sensor radius")).changed();
+            ui.weak("Unknown cells are assumed to be grass. The map you paint is the truth: the robot learns an edit only when it comes within range (dark cells = not seen yet).");
+        }
+        if restart {
+            self.restart_scenario();
+        }
         let pending = self.scn.as_ref().map_or(0, |s| s.pending(&self.grid));
         let Some(s) = &mut self.scn else { return };
         ui.add(egui::Slider::new(&mut s.rate, 1.0..=60.0).text("robot steps / s"));
@@ -1504,6 +1535,9 @@ impl App {
                         });
                     }
                     ui.label("Customizable CH: the contraction order comes from nested dissection (separators ranked last) and does not depend on terrain, so painting only re-runs the lower-triangle pass m(x,y) = min(m(x,y), m(x,z) + m(z,y)). Queries are the same up-only bidirectional search as CH (blue forward, red backward). It needs no witness searches, so it makes more shortcuts and the search spaces are larger than a tuned CH; what it buys is the cheap update.");
+                }
+                if pane.algo == Algo::Lpa {
+                    ui.label("LPA* (Figure 2 of the D* Lite paper): A* that keeps g and rhs between runs. Paint terrain and run again: only the cells whose distance from the start is affected are expanded again, and the pane shows the A* rerun for comparison. The start is fixed (moving it, or the goal, starts over); D* Lite is the variant for a moving robot. Heat map (View tab) = g, the distance from the start.");
                 }
                 if pane.algo == Algo::Rr {
                     if let Some(m) = &pane.blocked {
@@ -1947,6 +1981,9 @@ impl App {
             let rr = (cs * 0.7).clamp(5.0, 12.0);
             painter.circle_filled(center(scn.robot), rr, Color32::WHITE);
             painter.circle_stroke(center(scn.robot), rr, egui::Stroke::new(2.5, Color32::BLACK));
+            if let Some(f) = &scn.fog {
+                painter.circle_stroke(center(scn.robot), (f.radius as f32 + 0.5) * cs, egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 160)));
+            }
         }
         let r = (cs * 0.8).clamp(5.0, 14.0);
         painter.circle_filled(center(self.start), r, Color32::from_rgb(30, 200, 60));
@@ -1996,6 +2033,7 @@ fn demo_algos(name: &str) -> Option<Vec<Algo>> {
         "jps" => vec![Algo::AStar, Algo::Jps],
         "es" => vec![Algo::Es],
         "cch" => vec![Algo::Ch, Algo::Cch],
+        "lpa" => vec![Algo::AStar, Algo::Lpa],
         "rr" => vec![Algo::Rr],
         _ => return None,
     })
@@ -2019,6 +2057,19 @@ impl App {
                 if let Some(r) = &mut self.roads {
                     r.demo(self.dbg.demo.as_deref().unwrap_or("routes"));
                 }
+            } else if self.dbg.demo.as_deref() == Some("fog") {
+                let mut g = generate(MapKind::Rooms, 96, 64, 3, 0);
+                g.corner_cutting = false;
+                self.grid = g;
+                self.place_default_endpoints();
+                self.terrain_dirty = true;
+                self.fog = true;
+                self.fog_radius = 7;
+                self.scn = Some(self.new_scenario());
+                for _ in 0..60 {
+                    self.tick_scenario();
+                }
+                self.panes[0].overlay_dirty = true;
             } else if let Some(list) = self.dbg.demo.as_deref().and_then(demo_algos) {
                 self.panes.clear();
                 for (slot, a) in list.iter().enumerate() {
@@ -2056,7 +2107,7 @@ impl App {
                     self.terrain_dirty = true;
                     self.reset_all();
                 }
-                if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa" | "cch" | "rr")) {
+                if matches!(self.dbg.demo.as_deref(), Some("adaptive" | "hpa" | "cch" | "rr" | "lpa")) {
                     // first search, then walls across the middle of the route (cost increase), then search again
                     self.run_to_end();
                     let (mx, my) = (self.grid.w / 2, self.grid.h / 2);
