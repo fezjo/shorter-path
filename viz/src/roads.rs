@@ -152,6 +152,7 @@ pub struct RoadView {
     hl_job: Option<Job<(HubLabels, f64)>>,
     hl_pending: bool,
     hl_msg: String,
+    hl_show: bool,
     load_job: Option<(String, std::thread::JoinHandle<Result<Loaded, String>>)>,
     pending_run: bool,
     pending_animate: bool,
@@ -226,6 +227,7 @@ impl RoadView {
             hl_job: None,
             hl_pending: false,
             hl_msg: String::new(),
+            hl_show: true,
             load_job: None,
             pending_run: false,
             pending_animate: true,
@@ -476,6 +478,15 @@ impl RoadView {
             });
         }
         ui.separator();
+        ui.checkbox(&mut self.hl_show, "draw the hubs of the query on the map");
+        if self.hl_show {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(70, 140, 255), "blue: hubs of the start's out-label");
+                ui.colored_label(Color32::from_rgb(255, 150, 40), "orange: hubs of the destination's in-label");
+                ui.colored_label(Color32::from_rgb(120, 230, 120), "green: common hubs (the merge)");
+                ui.colored_label(Color32::YELLOW, "yellow ring: best hub; gold line: route through it");
+            });
+        }
         ui.strong("Query for the current start / destination");
         if let (Some(a), Some(b)) = (self.start, self.goal) {
             let t = Instant::now();
@@ -1495,6 +1506,40 @@ impl RoadView {
                 let w = 5.0 - run.algo as f32 * 0.7;
                 painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(w + 2.0, Color32::BLACK)));
                 painter.add(egui::Shape::line(pts, egui::Stroke::new(w, Color32::from_rgb(c[0].max(80), c[1].max(80), c[2].max(80)))));
+            }
+        }
+        // hub labels of the current query
+        if self.rtab == RTab::Hub && self.hl_show {
+            if let (Some(l), Some(hl), Some(a), Some(b)) = (&self.loaded, &self.hl, self.start, self.goal) {
+                let h = &hl.data;
+                let (out, inn) = (&h.out[a as usize], &h.inn[b as usize]);
+                let (_, best, _) = h.query(a, b);
+                if best.is_some() {
+                    let path = h.path(a, b);
+                    if path.len() >= 2 {
+                        let pts = self.route_polyline(rect, &path);
+                        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(6.0, Color32::BLACK)));
+                        painter.add(egui::Shape::line(pts, egui::Stroke::new(3.5, Color32::from_rgb(255, 205, 40))));
+                    }
+                }
+                let at = |rank: u32| self.to_screen(rect, l.rg.graph.coord(h.order[rank as usize]).unwrap());
+                let in_other = |list: &[spcore::hublabel::Entry], rank: u32| list.iter().any(|e| e.hub == rank);
+                for e in out {
+                    let common = in_other(inn, e.hub);
+                    let c = if common { Color32::from_rgb(120, 230, 120) } else { Color32::from_rgb(70, 140, 255) };
+                    painter.circle_filled(at(e.hub), if common { 4.5 } else { 3.5 }, c);
+                    painter.circle_stroke(at(e.hub), if common { 4.5 } else { 3.5 }, egui::Stroke::new(1.0, Color32::BLACK));
+                }
+                for e in inn {
+                    if in_other(out, e.hub) {
+                        continue;
+                    }
+                    painter.circle_filled(at(e.hub), 3.5, Color32::from_rgb(255, 150, 40));
+                    painter.circle_stroke(at(e.hub), 3.5, egui::Stroke::new(1.0, Color32::BLACK));
+                }
+                if let Some(r) = best {
+                    painter.circle_stroke(at(r), 10.0, egui::Stroke::new(3.0, Color32::YELLOW));
+                }
             }
         }
         // markers
