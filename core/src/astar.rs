@@ -3,6 +3,7 @@ use crate::graph::{Cost, Graph, INF};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
+use crate::scratch::ScratchVec;
 use crate::search::{Mark, MarkKind, Search};
 
 /// Counters shared by every algorithm.
@@ -34,11 +35,11 @@ pub struct AStar<G: Graph, H: Fn(u32) -> Cost> {
     h: H,
     pub source: u32,
     pub target: u32,
-    pub g: Vec<Cost>,
-    pub parent: Vec<u32>,
-    pub closed: Vec<bool>,
+    pub g: ScratchVec<Cost>,
+    pub parent: ScratchVec<u32>,
+    pub closed: ScratchVec<bool>,
     /// settle order index per vertex (u32::MAX = never), for gradient colouring
-    pub order: Vec<u32>,
+    pub order: ScratchVec<u32>,
     heap: BinaryHeap<Reverse<(Cost, Cost, u32)>>, // (f, INF - g, v)
     pub stats: Stats,
     /// Among equal f prefer larger g (default true). Off only for demonstrating tie effects.
@@ -58,10 +59,10 @@ impl<G: Graph, H: Fn(u32) -> Cost> AStar<G, H> {
             h,
             source,
             target,
-            g: vec![INF; n],
-            parent: vec![NONE; n],
-            closed: vec![false; n],
-            order: vec![NONE; n],
+            g: ScratchVec::new(n, INF),
+            parent: ScratchVec::new(n, NONE),
+            closed: ScratchVec::new(n, false),
+            order: ScratchVec::new(n, NONE),
             heap: BinaryHeap::new(),
             stats: Stats { path_cost: INF, ..Default::default() },
             prefer_larger_g: true,

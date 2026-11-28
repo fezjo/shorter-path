@@ -89,6 +89,7 @@ fn main() {
         let dij = t.elapsed().as_micros();
         // search time only: the reported per-query time excludes the O(n) array setup of this simple implementation
         let mut p2p_us = 0u128;
+        let wall = Instant::now();
         let mut p2p = vec![0u64; k * k];
         for (i, &s) in pts.iter().enumerate() {
             for (j, &d) in pts.iter().enumerate() {
@@ -97,6 +98,7 @@ fn main() {
                 p2p[i * k + j] = r.cost.unwrap();
             }
         }
+        let p2p_wall = wall.elapsed().as_micros();
         let t = Instant::now();
         let buckets = table_buckets(&ch, &pts, &pts);
         let b_us = t.elapsed().as_micros();
@@ -115,7 +117,7 @@ fn main() {
             }
         }
         println!(
-            "{k}x{k} table: Dijkstra x{k} {dij} us, {} CH queries {p2p_us} us (search time only), CH buckets {b_us} us, RPHAST {rp_us} us (restricted set {} of {n})",
+            "{k}x{k} table: Dijkstra x{k} {dij} us, {} CH queries {p2p_wall} us wall incl. setup ({p2p_us} us in the search), CH buckets {b_us} us, RPHAST {rp_us} us (restricted set {} of {n})",
             k * k,
             sel.set.len()
         );

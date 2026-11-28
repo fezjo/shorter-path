@@ -27,6 +27,7 @@ pub mod road;
 pub mod rr;
 pub mod rr_grid;
 pub mod scaling;
+pub mod scratch;
 pub mod traffic;
 
 pub use search::{Mark, MarkKind, Search};
