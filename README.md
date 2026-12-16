@@ -4,6 +4,10 @@ A desktop visualizer (Rust, egui) for a lecture on shortest paths beyond Dijkstr
 grid with a visible counter of work done. The algorithms live in `core` (no GUI dependencies, fully
 tested headless); `viz` is the GUI; `bench` prints counters on seeded random maps.
 
+![Grid mode](screenshot-grid.png)
+
+![Road network mode](screenshot-road.png)
+
 ```bash
 cargo run --release -p viz          # the visualizer (always use --release; debug is far too slow)
 cargo run --release --bin bench     # counters table; args: w h wall% seeds queries kind
