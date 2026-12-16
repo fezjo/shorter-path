@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("tierbc") {
-        tierbc(&args[2..]);
+    if matches!(args.get(1).map(String::as_str), Some("extra" | "tierbc")) {
+        extra(&args[2..]);
         return;
     }
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -74,9 +74,9 @@ fn main() {
     }
 }
 
-/// `bench tierbc [w h seeds queries]`: the Tier B/C algorithms, averages over random reachable queries
+/// `bench extra [w h seeds queries]` (alias `tierbc`): the extra pane algorithms, averages over random reachable queries
 /// (Manhattan distance >= (w+h)/4 so queries are not trivial). All exact algorithms are asserted equal to Dijkstra.
-fn tierbc(args: &[String]) {
+fn extra(args: &[String]) {
     use spcore::adaptive::{AdaptiveAStar, AdaptiveState};
     use spcore::ara::{AraStar, DEFAULT_SCHEDULE};
     use spcore::es::EsTree;
@@ -90,7 +90,7 @@ fn tierbc(args: &[String]) {
     use std::sync::Mutex;
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (w, h, seeds, queries) = (arg(0, 96), arg(1, 64), arg(2, 4), arg(3, 25));
-    println!("Tier B/C on {w}x{h} maps, {seeds} seeds x {queries} queries; `expanded` averages (the headline counter)\n");
+    println!("Extra algorithms on {w}x{h} maps, {seeds} seeds x {queries} queries; `expanded` averages (the headline counter)\n");
     for (name, kind) in [("random 15% walls", MapKind::RandomWalls), ("roads over grass", MapKind::RoadsOverGrass), ("noise terrain", MapKind::Noise)] {
         let (mut n, mut e_a, mut e_ara, mut e_ara1, mut ara_first, mut ara_iters) = (0u64, 0u64, 0u64, 0u64, 0f64, 0u64);
         let (mut e_hpa, mut hpa_ratio, mut hpa_worst) = (0u64, 0f64, 1f64);
@@ -176,7 +176,7 @@ fn tierbc(args: &[String]) {
         println!("  hub labels (CH order): avg label {:.1} entries, built in {:.0} ms/map, query scans {} label entries", hl_avg / seeds as f64, hl_ms / seeds as f64, hl_scanned / c);
         println!("  PHAST one-to-all sweeps {} vertices per source (= every vertex; Dijkstra settles {})", ph_sweep / c, dij_all / c);
     }
-    // Tier C on uniform grids
+    // Uniform-terrain algorithms (JPS, Even-Shiloach)
     let (mut n, mut e_a, mut e_j, mut scans, mut e_d, mut r_a) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut es_work, mut es_fresh, mut es_updates) = (0u64, 0u64, 0u64);
     for seed in 0..seeds as u64 {
