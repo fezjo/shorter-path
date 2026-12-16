@@ -429,7 +429,7 @@ impl RoadView {
     }
 
     fn side_hub(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Hub labels (pruned landmark labeling)");
+        crate::explain(ui.strong("Hub labels (pruned landmark labeling)"), "Hub labels");
         ui.label("Each vertex stores a sorted list of (hub, distance); a query is a merge of two lists. Built in CH order, so a CH is built first if missing.");
         let n = self.loaded.as_ref().map_or(0, |l| l.rg.graph.num_vertices());
         if n == 0 {
@@ -1106,7 +1106,7 @@ impl RoadView {
         for (i, (_, name, c)) in ALGOS.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.use_algo[i], "");
-                ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), *name);
+                crate::explain(ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), *name), name);
             });
         }
         let can = self.start.is_some() && self.goal.is_some();
@@ -1228,7 +1228,7 @@ impl RoadView {
                         continue;
                     }
                     let q = a.queries as u64;
-                    ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), *name);
+                    crate::explain(ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), *name), name);
                     ui.monospace((a.expanded[i] / q).to_string());
                     ui.monospace((a.relaxed[i] / q).to_string());
                     ui.monospace(fmt_us(a.us[i] / q));
@@ -1240,7 +1240,7 @@ impl RoadView {
     }
 
     fn side_iso(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Travel-time isochrones from one source");
+        crate::explain(ui.strong("Travel-time isochrones from one source"), "PHAST");
         ui.label("PHAST: an upward CH search, then one linear sweep over all vertices in rank order. Compared with a full Dijkstra from the same source.");
         let ready = self.phast.is_some();
         ui.horizontal(|ui| {
@@ -1342,7 +1342,7 @@ impl RoadView {
             let fastest = t.times.iter().map(|x| x.1).min().unwrap_or(1).max(1);
             egui::Grid::new("table_times").striped(true).show(ui, |ui| {
                 for (name, us) in &t.times {
-                    ui.label(name);
+                    crate::explain(ui.label(name), name);
                     ui.monospace(format!("{}  ({:.0}x)", fmt_us(*us), *us as f64 / fastest as f64));
                     ui.end_row();
                 }

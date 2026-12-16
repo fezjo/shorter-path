@@ -29,6 +29,17 @@ use spcore::grid::*;
 use spcore::search::{Mark, MarkKind, Search};
 use std::sync::Arc;
 
+/// Adds the algorithm explanation from `spcore::about` as a tooltip, if `label` names an algorithm.
+pub(crate) fn explain(r: egui::Response, label: &str) -> egui::Response {
+    match spcore::about::idea(label) {
+        Some(t) => r.on_hover_ui(|ui| {
+            ui.set_max_width(420.0);
+            ui.label(t);
+        }),
+        None => r,
+    }
+}
+
 type Heur = Box<dyn Fn(u32) -> Cost>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1183,7 +1194,7 @@ impl App {
         match self.tab {
             Tab::Algo => {
                 let mut on = self.scn.is_some();
-                if ui.checkbox(&mut on, "D* Lite scenario (robot walks while you edit)").changed() {
+                if explain(ui.checkbox(&mut on, "D* Lite scenario (robot walks while you edit)"), "D* Lite").changed() {
                     self.scn = on.then(|| self.new_scenario());
                     self.overlaid = false;
                     self.running = false;
@@ -1217,7 +1228,7 @@ impl App {
             let frac = ex[k] as f32 / max as f32;
             let ratio = if ex[k] > 0 { format!("{} ({:.1}x fewer)", ex[k], max as f64 / ex[k] as f64) } else { "-".into() };
             let route = p.route().map_or(String::new(), |r| format!(", route {}", route_text(r, best)));
-            ui.add(egui::ProgressBar::new(frac).fill(Color32::from_rgb(c[0], c[1], c[2])).text(format!("{}: {}{}", p.algo.name(), ratio, route)));
+            explain(ui.add(egui::ProgressBar::new(frac).fill(Color32::from_rgb(c[0], c[1], c[2])).text(format!("{}: {}{}", p.algo.name(), ratio, route))), p.algo.name());
         }
     }
 
@@ -1305,7 +1316,7 @@ impl App {
             ui.group(|ui| {
                 let c = pane.color;
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), egui::RichText::new(format!("{} {}", pane_label(i), pane.algo.name())).strong());
+                    explain(ui.colored_label(Color32::from_rgb(c[0], c[1], c[2]), egui::RichText::new(format!("{} {}", pane_label(i), pane.algo.name())).strong()), pane.algo.name());
                     if pane.stopped {
                         ui.weak("(stopped)");
                     }
@@ -1337,7 +1348,7 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (a, name) in Algo::ALL {
-                        if ui.selectable_value(&mut pane.algo, a, name).changed() {
+                        if explain(ui.selectable_value(&mut pane.algo, a, name), name).changed() {
                             reset = true;
                             pane.reset();
                         }

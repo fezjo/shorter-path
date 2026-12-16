@@ -120,7 +120,7 @@ fn table(ui: &mut egui::Ui, id: &str, rows: &[ScalingRow], cell: impl Fn(&Scalin
     egui::Grid::new(id).striped(true).show(ui, |ui| {
         ui.strong("graph");
         for (i, n) in ALGO_NAMES.iter().enumerate() {
-            ui.colored_label(Color32::from_rgb(COLOURS[i][0], COLOURS[i][1], COLOURS[i][2]), *n);
+            crate::explain(ui.colored_label(Color32::from_rgb(COLOURS[i][0], COLOURS[i][1], COLOURS[i][2]), *n), n);
         }
         ui.end_row();
         for r in rows {

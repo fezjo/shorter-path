@@ -1447,7 +1447,7 @@ impl TrafficView {
         for (i, r) in self.rows.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.show_row[i.min(5)], "");
-                ui.colored_label(Color32::from_rgb(r.colour[0], r.colour[1], r.colour[2]), egui::RichText::new(r.name).strong());
+                crate::explain(ui.colored_label(Color32::from_rgb(r.colour[0], r.colour[1], r.colour[2]), egui::RichText::new(r.name).strong()), r.name);
                 let route = match (r.cost, r.answered) {
                     (Some(c), _) => {
                         let t = fmt_time(c);
@@ -1537,7 +1537,7 @@ impl TrafficView {
     }
 
     fn side_driver(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Driver scenario (D* Lite)");
+        crate::explain(ui.strong("Driver scenario (D* Lite)"), "D* Lite");
         ui.label("A vehicle follows the best route. Close roads ahead of it (button, click, incidents, congestion): D* Lite repairs the plan, A* is rerun from the vehicle's position for comparison.");
         let can = self.start.is_some() && self.goal.is_some();
         ui.horizontal(|ui| {
@@ -1580,7 +1580,7 @@ impl TrafficView {
         ));
         egui::Grid::new("edits").striped(true).show(ui, |ui| {
             for h in ["#", "event", "edges", "D* Lite", "A* rerun", "R-R"] {
-                ui.strong(h);
+                crate::explain(ui.strong(h), h);
             }
             ui.end_row();
             for (i, e) in d.edits.iter().enumerate().rev().take(12) {
