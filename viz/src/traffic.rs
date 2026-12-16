@@ -113,6 +113,12 @@ impl Driver {
         Driver { d, trail: vec![s], arrived: s == t, stuck: false, dstar_marks: Arc::new(marks) }
     }
 
+    /// Travel time (tenths of a second, at the current congestion) of the edge the vehicle takes next.
+    fn next_cost(&self) -> Option<u32> {
+        let v = self.d.next_step()?;
+        self.d.graph().out_edges(self.d.start).filter(|e| e.to == v).map(|e| e.cost).min().map(|c| c as u32)
+    }
+
     fn tick(&mut self) {
         if self.arrived || self.stuck {
             return;
@@ -562,7 +568,7 @@ pub struct TrafficView {
     demo_queue: VecDeque<&'static str>,
     driver_alt: bool,
     playing: bool,
-    ticks_per_s: f32,
+    sim_speed: f32, // simulated seconds per real second
     tick_accum: f32,
     show_dstar: bool,
     show_astar: bool,
@@ -638,7 +644,7 @@ impl TrafficView {
             demo_queue: VecDeque::new(),
             driver_alt: false,
             playing: false,
-            ticks_per_s: 10.0,
+            sim_speed: 60.0,
             tick_accum: 0.0,
             show_dstar: true,
             show_astar: true,
@@ -1002,8 +1008,12 @@ impl TrafficView {
         }
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         if let Some(t) = self.rush {
-            self.rush_clock += dt as f64;
-            if self.rush_clock >= 0.5 {
+            // simulated time, shared with the vehicle: one 30 min step of the day per 1800 simulated seconds;
+            // with a driver the day only advances while the vehicle is driving
+            if self.driver.is_none() || self.playing {
+                self.rush_clock += (dt * self.sim_speed) as f64;
+            }
+            if self.rush_clock >= 1800.0 {
                 self.rush_clock = 0.0;
                 let t = t + 1.0 / 48.0;
                 if t > 1.0 {
@@ -1020,11 +1030,20 @@ impl TrafficView {
         }
         if self.playing {
             if let Some(d) = &mut self.driver {
-                self.tick_accum += dt * self.ticks_per_s;
-                let steps = (self.tick_accum as usize).min(3);
-                self.tick_accum -= self.tick_accum.floor();
-                for _ in 0..steps {
+                // simulated time in tenths of a second; each edge costs its weight, so a slow road takes longer
+                self.tick_accum += dt * self.sim_speed * 10.0;
+                let mut steps = 0;
+                while steps < 8 && !(d.arrived || d.stuck) {
+                    let c = d.next_cost().unwrap_or(1).max(1) as f32;
+                    if self.tick_accum < c {
+                        break;
+                    }
+                    self.tick_accum -= c;
                     d.tick();
+                    steps += 1;
+                }
+                if steps == 8 || d.arrived || d.stuck {
+                    self.tick_accum = 0.0; // never save up a burst
                 }
                 if steps > 0 {
                     if let Some(sn) = &mut self.snap {
@@ -1323,12 +1342,14 @@ impl TrafficView {
             }
         });
         ui.label(&self.load_msg);
-        if self.upd.is_some() {
-            ui.horizontal(|ui| {
+        // fixed-height row so the spinner appearing does not shift the layout below
+        ui.horizontal(|ui| {
+            ui.set_min_height(20.0);
+            if self.upd.is_some() {
                 ui.spinner();
                 ui.weak("updating in the background (repair, queries); the vehicle waits");
-            });
-        }
+            }
+        });
         if let Some(s) = &self.skipped {
             ui.colored_label(Color32::from_rgb(230, 160, 40), s);
         }
@@ -1358,7 +1379,7 @@ impl TrafficView {
                     self.rush = None;
                 } else {
                     self.rush = Some(0.0);
-                    self.rush_clock = 1.0;
+                    self.rush_clock = 1800.0;
                 }
             }
             if let Some(t) = self.rush {
@@ -1540,7 +1561,7 @@ impl TrafficView {
                 }
             }
         });
-        ui.add(egui::Slider::new(&mut self.ticks_per_s, 1.0..=60.0).logarithmic(true).text("vertices/s"));
+        ui.add(egui::Slider::new(&mut self.sim_speed, 1.0..=3600.0).logarithmic(true).text("simulated s per s (vehicle, rush hour)"));
         ui.horizontal(|ui| {
             if ui.checkbox(&mut self.show_dstar, "D* Lite expansions (teal)").changed() {
                 self.overlay_dirty = true;

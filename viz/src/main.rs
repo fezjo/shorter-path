@@ -715,8 +715,11 @@ impl App {
     }
 
     fn restart_scenario(&mut self) {
-        if self.scn.is_some() {
-            self.scn = Some(self.new_scenario());
+        if let Some(old) = &self.scn {
+            let rate = old.rate; // a restart keeps the robot speed
+            let mut s = self.new_scenario();
+            s.rate = rate;
+            self.scn = Some(s);
             self.panes[0].overlay_dirty = true;
         }
     }
@@ -726,7 +729,9 @@ impl App {
             if s.compatible(&self.grid) {
                 s.tick(&self.grid);
             } else {
+                let rate = s.rate;
                 s = self.new_scenario();
+                s.rate = rate;
             }
             self.scn = Some(s);
             self.panes[0].overlay_dirty = true;

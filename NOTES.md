@@ -178,3 +178,5 @@ LPA* (Figure 2), fog of war, ES insertions (not part of the algorithm), HPA* mul
 ### Housekeeping pass (branch `housekeeping`)
 - Screen checks with the headless hook (new demos `VIZ_DEMO=scenario|ch|panes|undo`): the D* Lite scenario, the CH pane (rank heat map, shortcut lines, build info), pane Stop/Hide/Remove, and undo/redo counters all render and behave as intended. Fixed: the pane title was drawn on top of the "D* Lite scenario" title.
 - `pub mod rr;` was removed from `core/src/lib.rs` on this branch: the first commit on `main` captured the traffic session's in-progress `lib.rs` without its `rr.rs`, so `main` HEAD did not build. (Merged into `main`: `pub mod rr;` is kept; `rr.rs` exists.)
+
+- Traffic driver speed is now simulated time, not vertices per second: the slider is "simulated s per s" (1-3600, default 60) and the vehicle crosses each edge only after its current travel time (edge weight, tenths of a second, congestion included) has elapsed, so slow or congested roads take visibly longer.
