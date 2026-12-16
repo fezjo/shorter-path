@@ -47,3 +47,19 @@ fn names_unique_and_texts_present() {
         assert!(ABOUT[i + 1..].iter().all(|b| b.name != a.name), "{}", a.name);
     }
 }
+
+/// docs/GUIDE.md, section "Algorithms", has exactly these paragraphs in this order.
+#[test]
+fn guide_matches() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/GUIDE.md");
+    let guide = std::fs::read_to_string(path).unwrap();
+    let start = guide.find("## Algorithms\n").expect("guide has an Algorithms section");
+    let section = &guide[start..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    let mut want = String::new();
+    for a in ABOUT {
+        want += &format!("### {}\n\n{}\n\n", a.name, a.idea);
+    }
+    let got = &section[section.find("### ").unwrap()..];
+    assert_eq!(got.trim_end(), want.trim_end(), "regenerate the Algorithms section of docs/GUIDE.md from core/src/about.rs");
+}
